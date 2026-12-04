@@ -613,7 +613,11 @@ fn heavy_operations_survive_a_cut_anywhere() {
     use std::io::Write as _;
     for (cs, clusters) in [(4096u32, 40_000u32), (32768, 6000)] {
         let blank = blank(cs, clusters);
-        for op in ops::standard(cluster_size(&blank)).into_iter().filter(|o| o.heavy) {
+        // 10 000 files of a cluster each do not fit the 32 KiB size: it gets the large file only.
+        for op in ops::standard(cluster_size(&blank))
+            .into_iter()
+            .filter(|o| o.heavy && (cs == 4096 || o.name == "create-large"))
+        {
             for mode in MODES {
                 let at = std::time::Instant::now();
                 let report = cuts(&blank, &op, mode);
@@ -645,4 +649,44 @@ fn time_the_heavy_writes() {
         drop(fs);
         std::fs::remove_file(&work).unwrap();
     }
+}
+
+#[test]
+fn names_that_fold_together_are_one_name() {
+    let (_t, fs) = open(blank(4096, 2000));
+    let root = fs.root();
+    create(&fs, root, "\u{dc}ber.txt", 5, 1);
+    let err = fs
+        .writer()
+        .unwrap()
+        .create_file(root, "\u{fc}BER.TXT", &mut Data { len: 1, seed: 1 }.reader(), 1, &NewTimes::default(), &mut GO.clone())
+        .unwrap_err();
+    assert!(matches!(err, atlas_fs_core::error::Error::AlreadyExists { .. }), "{err:?}");
+    // The reader finds it by either spelling.
+    assert!(fs.lookup(root, "\u{fc}ber.txt").unwrap().is_some());
+    // A different letter is a different name.
+    create(&fs, root, "\u{dc}bex.txt", 5, 1);
+}
+
+#[test]
+fn volumes_the_writer_does_not_understand_are_refused_before_a_write() {
+    let image = blank(4096, 2000);
+    let g = crate::boot::parse(&image[..512]).unwrap();
+    // A damaged up-case table: its checksum no longer holds.
+    let mut bad = image.clone();
+    let up = usize::try_from(g.cluster_offset(3).unwrap()).unwrap();
+    bad[up + 40] ^= 0x55;
+    let target = Arc::new(MemTarget::new(bad.clone()));
+    let err = mount_writable(target.clone(), WriteOptions::default()).err().unwrap();
+    assert!(matches!(err, atlas_fs_core::error::Error::ReadOnly { .. }), "{err:?}");
+    assert_eq!(target.snapshot(), bad, "a refused volume is not touched");
+    // TexFAT: two FATs.
+    let mut tex = image.clone();
+    tex[110] = 2;
+    let target = Arc::new(MemTarget::new(tex.clone()));
+    assert!(mount_writable(target.clone(), WriteOptions::default()).is_err());
+    assert_eq!(target.snapshot(), tex);
+    // A medium shorter than the volume.
+    let short = image[..image.len() / 2].to_vec();
+    assert!(mount_writable(Arc::new(MemTarget::new(short)), WriteOptions::default()).is_err());
 }
