@@ -172,7 +172,7 @@ impl Dir {
                 if !byte.is_multiple_of(SLOT as u64) {
                     return None;
                 }
-                return usize::try_from(byte / SLOT as u64).ok();
+                return usize::try_from(byte.checked_div(SLOT as u64)?).ok();
             }
             before = before.checked_add(len)?;
         }
@@ -223,7 +223,7 @@ impl Dir {
                     run = run.saturating_add(1);
                     if run >= n {
                         let start = slot.saturating_add(1).saturating_sub(n);
-                        if start / s == slot / s {
+                        if start.checked_div(s) == slot.checked_div(s) {
                             return Some(start);
                         }
                     }
@@ -234,10 +234,12 @@ impl Dir {
         }
         let mut start = self.end;
         let up = |at: usize, to: usize| at.div_ceil(to).saturating_mul(to);
-        if (n <= s && (start % s).saturating_add(n) > s) || (n > s && start % s != 0) {
+        if (n <= s && start.checked_rem(s).unwrap_or(0).saturating_add(n) > s)
+            || (n > s && !start.is_multiple_of(s))
+        {
             start = up(start, s);
         }
-        if n <= c && (start % c).saturating_add(n) > c {
+        if n <= c && start.checked_rem(c).unwrap_or(0).saturating_add(n) > c {
             start = up(start, c);
         }
         (start.saturating_add(n) <= self.capacity()).then_some(start)
@@ -280,11 +282,6 @@ impl Dir {
     /// Bytes of the folder.
     pub fn len(&self) -> u64 {
         self.bytes.len() as u64
-    }
-
-    /// True when the folder has no bytes.
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 }
 

@@ -84,11 +84,6 @@ impl Bitmap {
         Some(byte >> i.checked_rem(8)? & 1 == 1)
     }
 
-    /// True when `cluster` is allocated (a cluster outside the heap is).
-    pub fn is_used(&self, cluster: u32) -> bool {
-        self.bit(cluster).unwrap_or(true)
-    }
-
     /// Clusters allocated.
     pub fn used(&self) -> u64 {
         let total = u64::from(self.clusters);

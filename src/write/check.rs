@@ -357,7 +357,7 @@ impl Walk<'_> {
 
     /// Reads the sets of one folder.
     fn folder(&mut self, f: &Folder, bytes: &[u8], queue: &mut Vec<Folder>) {
-        let slots: Vec<&[u8]> = bytes.chunks_exact(SLOT).collect();
+        let slots: Vec<&[u8]> = bytes.as_chunks::<SLOT>().0.iter().map(|s| s.as_slice()).collect();
         let mut names: HashSet<Vec<u16>> = HashSet::new();
         let mut i = 0usize;
         while let Some(&slot) = slots.get(i) {
@@ -470,11 +470,11 @@ impl Walk<'_> {
                 }
             }
             if meta.is_dir() {
-                if meta.data_len == 0 || meta.data_len % cs != 0 {
+                if meta.data_len == 0 || !meta.data_len.is_multiple_of(cs) {
                     self.add(Damage, format!("{path}: the folder's length is not whole clusters"));
                     continue;
                 }
-                self.claim_chain(&path, meta.first_cluster, meta.contiguous(), meta.data_len / cs, true);
+                self.claim_chain(&path, meta.first_cluster, meta.contiguous(), meta.data_len.checked_div(cs).unwrap_or(0), true);
                 queue.push(Folder {
                     first: meta.first_cluster,
                     contiguous: meta.contiguous(),
@@ -506,7 +506,7 @@ impl Walk<'_> {
         let mut unmarked = 0u64;
         let mut first_unmarked = 0u32;
         for c in 2..total.saturating_add(2) {
-            let i = usize::try_from(c - 2).unwrap_or(usize::MAX);
+            let i = usize::try_from(c.saturating_sub(2)).unwrap_or(usize::MAX);
             let marked = bits
                 .get(i / 8)
                 .is_some_and(|b| b >> (i % 8) & 1 == 1);

@@ -359,3 +359,285 @@ fn the_check_names_damage_and_leftovers() {
     bad[set_at + 2] ^= 0xFF;
     assert!(!report_of(&bad).is_crash_safe());
 }
+
+/// A volume file for the outside checkers: a bare image, or a disk image
+/// (a fixed VHD) with an MBR whose first partition is the volume.
+fn volume_of(path: &std::path::Path) -> Arc<dyn BlockTarget> {
+    use atlas_fs_core::io::block::WritableSlice;
+    use atlas_fs_core::io::file::FileTarget;
+    let file: Arc<dyn BlockTarget> = Arc::new(FileTarget::open(path).unwrap());
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let mut mbr = [0u8; 512];
+    file.read_at(0, &mut mbr).unwrap();
+    if name.ends_with(".img") {
+        return file;
+    }
+    let le = |at: usize| u64::from(u32::from_le_bytes(mbr[at..at + 4].try_into().unwrap()));
+    let (start, count) = (le(446 + 8) * 512, le(446 + 12) * 512);
+    Arc::new(WritableSlice::new(file, start, count).unwrap())
+}
+
+/// The time [`mark`] sets: 2023-11-14 22:13:20 UTC.
+const MARK_TIME: i64 = 1_700_000_000;
+
+fn try_mark(fs: &dyn FileSystem, path: &str) -> atlas_fs_core::error::Result<()> {
+    let node = ops::find(fs, path)?;
+    let writer = fs.writer().unwrap();
+    writer.set_attributes(
+        node,
+        FileAttributes(FileAttributes::READ_ONLY | FileAttributes::HIDDEN | FileAttributes::ARCHIVE),
+    )?;
+    writer.set_times(
+        node,
+        &SetTimes {
+            modified: Some(Timestamp::from_unix(MARK_TIME, 0)),
+            ..SetTimes::default()
+        },
+    )
+}
+
+#[test]
+fn attributes_and_times_survive_cuts_and_read_back() {
+    let op = Op {
+        name: "marks",
+        setup: vec![Step::Create("marked.txt".into(), Data { len: 700, seed: 3 })],
+        steps: vec![],
+        heavy: false,
+    };
+    let image = prepared(blank(4096, 2000), &op);
+    for mode in MODES {
+        let report = run_crash_cuts(
+            mode,
+            &mut || image.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let fs = mount_writable(device, WriteOptions::new(3600))?;
+                try_mark(&fs, "marked.txt")?;
+                fs.writer().unwrap().close()
+            },
+            &mut |_, image| {
+                let report = report_of(image);
+                if !report.is_crash_safe() {
+                    return Err(format!("damage: {:?}", report.problems));
+                }
+                let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).map_err(|e| e.to_string())?;
+                let node = ops::find(&fs, "marked.txt").map_err(|e| e.to_string())?;
+                if read(&fs, node) != (Data { len: 700, seed: 3 }).bytes() {
+                    return Err("the contents changed".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(report.is_clean(), "{mode:?}: {report}");
+    }
+    let (target, fs) = open(image.clone());
+    try_mark(&fs, "marked.txt").unwrap();
+    fs.writer().unwrap().close().unwrap();
+    let again = crate::mount(Arc::new(MemSource::new(target.snapshot()))).unwrap();
+    let md = again.metadata(ops::find(&again, "marked.txt").unwrap()).unwrap();
+    // The zone is stored beside the time: the reader gives UTC.
+    assert_eq!(md.modified.map(|t| t.unix_seconds()), Some(MARK_TIME));
+}
+
+/// The operations of [`outside_images`], with every path under `under`.
+fn outside_op(under: &str, big: u64) -> Op {
+    let d = |len: u64, seed: u64| Data { len, seed };
+    let p = |s: &str| format!("{under}{s}");
+    let mut steps = Vec::new();
+    if let Some(folder) = under.strip_suffix('/') {
+        steps.push(Step::Folder(folder.to_owned()));
+    }
+    steps.extend([
+        Step::Folder(p("docs")),
+        Step::Folder(p("docs/deep")),
+        Step::Create(p("Hello World.txt"), d(100, 1)),
+        Step::Create(p("UPPER.TXT"), d(0, 2)),
+        Step::Create(p("lower.txt"), d(1, 3)),
+        Step::Create(p("MiXed.Txt"), d(4097, 4)),
+        Step::Create(p("\u{dc}n\u{ef}code name \u{2713}.txt"), d(70_000, 5)),
+        Step::Create(p("a b.txt"), d(513, 6)),
+        Step::Create(p(".hidden"), d(12, 7)),
+        Step::Create(p("two.dots.txt"), d(3, 8)),
+        Step::Create(p("docs/deep/big.bin"), d(big, 9)),
+        Step::Folder(p("many")),
+    ]);
+    for i in 0..6 {
+        steps.push(Step::Create(p(&format!("long file name {i}.txt")), d(10 + i, 20 + i)));
+    }
+    for i in 0..300 {
+        steps.push(Step::Create(p(&format!("many/file {i:05}")), d(16, 100 + i)));
+    }
+    steps.extend([
+        Step::Rename(
+            p("Hello World.txt"),
+            p("docs/hello renamed with a very long name for more entries.txt"),
+        ),
+        Step::Rename(p("docs"), p("documents")),
+        Step::Overwrite(p("lower.txt"), d(200_000, 30)),
+        Step::Overwrite(p("documents/deep/big.bin"), d(5, 31)),
+        Step::Remove(p("UPPER.TXT")),
+        Step::Remove(p(".hidden")),
+    ]);
+    Op {
+        name: "outside",
+        setup: vec![],
+        steps,
+        heavy: false,
+    }
+}
+
+/// Writes a tree of every kind of name and operation onto the volumes in
+/// `ATLAS_EXFAT_OUTSIDE_DIR` (blank images from `tools/y4/f3-make.sh`, or
+/// copies of Windows' reference disks), closes them, and leaves
+/// `<name>.expect.json` beside each for `tools/y4/check-linux.sh exfat
+/// --expect`. On a disk image the tree goes under `atlas`, beside what is
+/// there. Run: `cargo test --lib outside_images -- --ignored`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_images() {
+    let dir = std::env::var("ATLAS_EXFAT_OUTSIDE_DIR").expect("ATLAS_EXFAT_OUTSIDE_DIR");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "img" && e != "vhd") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("cut-") {
+            continue;
+        }
+        let target = volume_of(&path);
+        let small = target.len() < 8 << 20;
+        let disk = path.extension().is_some_and(|e| e == "vhd");
+        let fs = mount_writable(target, WriteOptions::new(3600)).unwrap();
+        let under = if disk { "atlas/" } else { "" };
+        let op = outside_op(under, if small { 600_000 } else { 3 << 20 });
+        let absent: Vec<String> = ["Hello World.txt", "UPPER.TXT", ".hidden", "docs"]
+            .iter()
+            .map(|n| format!("{under}{n}"))
+            .collect();
+        op.run(&fs).unwrap();
+        let report = fs.writer().unwrap().check().unwrap();
+        assert!(report.is_clean() || report.is_crash_safe(), "{name}: {report:?}");
+        fs.writer().unwrap().close().unwrap();
+        let report = report_of(&volume_bytes(&path));
+        assert!(report.is_clean(), "{name}: {report:?}");
+        std::fs::write(
+            path.with_extension("expect.json"),
+            op.after().expect_json(&name, "exfat", &absent),
+        )
+        .unwrap();
+    }
+}
+
+fn volume_bytes(path: &std::path::Path) -> Vec<u8> {
+    let t = volume_of(path);
+    let mut v = vec![0u8; usize::try_from(t.len()).unwrap()];
+    t.read_at(0, &mut v).unwrap();
+    v
+}
+
+/// For each blank image `cut-*.img` in `ATLAS_EXFAT_OUTSIDE_DIR`, cuts every
+/// standard operation in every mode and writes one image for each different
+/// kind of leftover found, with the files no cut may touch in its
+/// `expect.json`: for `tools/y4/check-linux.sh exfat --replay --expect`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_cuts() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_EXFAT_OUTSIDE_DIR").expect("ATLAS_EXFAT_OUTSIDE_DIR"));
+    let blanks: Vec<_> = std::fs::read_dir(dir.join("cuts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("cut-") && n.ends_with(".img")
+        })
+        .collect();
+    assert!(!blanks.is_empty(), "no cuts/cut-*.img in {dir:?}");
+    for path in blanks {
+        let blank = std::fs::read(&path).unwrap();
+        let kind = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut list = ops::standard(cluster_size(&blank));
+        list.retain(|o| !o.heavy);
+        list.extend(moving_renames());
+        for op in &list {
+            let image = prepared(blank.clone(), op);
+            let kept = op.before().unchanged(&op.after());
+            for mode in MODES {
+                let report = run_crash_cuts(
+                    mode,
+                    &mut || image.clone(),
+                    &mut |device: Arc<dyn BlockTarget>| {
+                        let fs = mount_writable(device, WriteOptions::default())?;
+                        let r = op.run(&fs);
+                        let _ = fs.writer().unwrap().close();
+                        r
+                    },
+                    &mut |cut, image| {
+                        judge(op, image)?;
+                        let mut shape: Vec<String> = report_of(image)
+                            .problems
+                            .iter()
+                            .map(|p| p.message.replace(|c: char| c.is_ascii_digit(), ""))
+                            .collect();
+                        shape.sort();
+                        let what = shape.join(";");
+                        let leftovers: Vec<&str> = what
+                            .split(';')
+                            .filter(|s| !s.contains("dirty") && !s.contains("cleanly"))
+                            .collect();
+                        if seen.insert(leftovers.join(";")) {
+                            let name = format!("{kind}-{}-{mode:?}-{cut}", op.name);
+                            ops::dump(&dir.join("cuts"), &name, "exfat", image, &kept, &[]).map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(report.is_clean(), "{kind} {} {mode:?}: {report}", op.name);
+            }
+        }
+    }
+}
+
+/// `create-large` and `many-files` cut anywhere. Run:
+/// `cargo test --release --lib heavy_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "minutes of work: run in release"]
+fn heavy_operations_survive_a_cut_anywhere() {
+    use std::io::Write as _;
+    for (cs, clusters) in [(4096u32, 40_000u32), (32768, 6000)] {
+        let blank = blank(cs, clusters);
+        for op in ops::standard(cluster_size(&blank)).into_iter().filter(|o| o.heavy) {
+            for mode in MODES {
+                let at = std::time::Instant::now();
+                let report = cuts(&blank, &op, mode);
+                let took = at.elapsed();
+                writeln!(std::io::stdout(), "{cs} {} {mode:?}: {report} in {took:?}", op.name).unwrap();
+                assert!(report.is_clean(), "{cs} {} {mode:?}: {report}", op.name);
+            }
+        }
+    }
+}
+
+/// Times a 64 MiB file and 10 000 small files on the image named by
+/// `ATLAS_EXFAT_TIME_IMAGE` (a blank exFAT of 128 MiB or more).
+#[test]
+#[ignore = "a measurement: run in release"]
+fn time_the_heavy_writes() {
+    use std::io::Write as _;
+    let path = std::env::var("ATLAS_EXFAT_TIME_IMAGE").expect("ATLAS_EXFAT_TIME_IMAGE");
+    for op in ops::standard(4096).into_iter().filter(|o| o.heavy) {
+        let work = format!("{path}.work");
+        std::fs::copy(&path, &work).unwrap();
+        let target = Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&work)).unwrap());
+        let fs = mount_writable(target, WriteOptions::default()).unwrap();
+        let at = std::time::Instant::now();
+        op.run(&fs).unwrap();
+        fs.writer().unwrap().close().unwrap();
+        let took = at.elapsed();
+        writeln!(std::io::stdout(), "{}: {took:?}", op.name).unwrap();
+        drop(fs);
+        std::fs::remove_file(&work).unwrap();
+    }
+}

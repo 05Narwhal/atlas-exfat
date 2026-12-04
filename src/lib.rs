@@ -214,31 +214,6 @@ impl ExFat {
         &self.table
     }
 
-    /// The medium the volume was mounted from.
-    pub(crate) fn medium(&self) -> &Arc<dyn BlockSource> {
-        &self.source
-    }
-
-    /// Tells the reader about a set whose stream slot is not the slot after
-    /// its primary (the writer placed it across a cluster boundary).
-    pub(crate) fn note_set(&self, node: u64, meta: Meta, stream_at: u64) {
-        let mut map = self
-            .straddling
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if map.len() < MAX_REMEMBERED || map.contains_key(&node) {
-            map.insert(node, (meta, stream_at));
-        }
-    }
-
-    /// Forgets a remembered set (it was removed or moved).
-    pub(crate) fn forget_set(&self, node: u64) {
-        self.straddling
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&node);
-    }
-
     pub(crate) fn volume_info(&self) -> VolumeInfo {
         let mut label = None;
         let mut bitmap = None;

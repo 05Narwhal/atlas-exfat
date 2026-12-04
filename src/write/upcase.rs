@@ -22,8 +22,10 @@ impl Upcase {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let mut map: Vec<u16> = (0..=u16::MAX).collect();
         let mut units = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0)]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c));
         let mut at = 0usize;
         while let Some(u) = units.next() {
             if u == 0xFFFF {
@@ -75,6 +77,7 @@ pub fn table_checksum(bytes: &[u8]) -> u32 {
     sum
 }
 
+#[cfg(any(test, feature = "test-util"))]
 /// A small table for test volumes: ASCII and Latin-1 letters, `ÿ` to `Ÿ`.
 pub fn small_table() -> Vec<u8> {
     let mut units: Vec<u16> = (0..0x100u16).collect();

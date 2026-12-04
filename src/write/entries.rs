@@ -5,7 +5,7 @@
 
 use atlas_fs_core::fs::Timestamp;
 
-use crate::dir::{ATTR_DIRECTORY, SLOT, TYPE_FILE, TYPE_NAME, TYPE_STREAM};
+use crate::dir::{SLOT, TYPE_FILE, TYPE_NAME, TYPE_STREAM};
 
 /// Attribute: read only.
 pub const ATTR_READ_ONLY: u16 = 0x01;
@@ -166,11 +166,6 @@ pub fn build_set(name: &[u16], hash: u16, f: &Fields) -> Vec<u8> {
     let sum = set_checksum(&set);
     put(&mut set, 2, &sum.to_le_bytes());
     set
-}
-
-/// True when `attr` marks a folder.
-pub fn is_folder(attr: u16) -> bool {
-    attr & ATTR_DIRECTORY != 0
 }
 
 #[cfg(test)]

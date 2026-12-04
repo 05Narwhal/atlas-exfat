@@ -225,7 +225,7 @@ fn load_upcase(
     len: u64,
 ) -> Result<Upcase> {
     let bad = |what: &'static str| corrupt("exFAT up-case table", CorruptKind::Other(what));
-    if len == 0 || len > upcase::MAX_TABLE_BYTES || len % 2 != 0 {
+    if len == 0 || len > upcase::MAX_TABLE_BYTES || !len.is_multiple_of(2) {
         return Err(bad("the table has an impossible length"));
     }
     let clusters = len.div_ceil(u64::from(geo.cluster_size));
