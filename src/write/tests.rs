@@ -515,10 +515,11 @@ fn outside_images() {
             .iter()
             .map(|n| format!("{under}{n}"))
             .collect();
-        op.run(&fs).unwrap();
+        op.run(&fs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let report = fs.writer().unwrap().check().unwrap();
         assert!(report.is_clean() || report.is_crash_safe(), "{name}: {report:?}");
         fs.writer().unwrap().close().unwrap();
+        drop(fs);
         let report = report_of(&volume_bytes(&path));
         assert!(report.is_clean(), "{name}: {report:?}");
         std::fs::write(

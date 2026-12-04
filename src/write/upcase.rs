@@ -28,11 +28,16 @@ impl Upcase {
             .map(|c| u16::from_le_bytes(*c));
         let mut at = 0usize;
         while let Some(u) = units.next() {
-            if u == 0xFFFF {
-                let skip = usize::from(units.next()?);
-                at = at.checked_add(skip)?;
+            if u == 0xFFFF
+                && let Some(skip) = units.next()
+            {
+                at = at.checked_add(usize::from(skip))?;
             } else {
-                *map.get_mut(at)? = u;
+                // A literal. (A lone 0xFFFF at the very end is the last code
+                // unit mapping to itself, as `mkfs.exfat` writes it.)
+                if let Some(slot) = map.get_mut(at) {
+                    *slot = u;
+                }
                 at = at.checked_add(1)?;
             }
             if at > UNITS {
@@ -117,8 +122,8 @@ mod tests {
             bytes.extend_from_slice(&0xFFFFu16.to_le_bytes());
         }
         assert!(Upcase::parse(&bytes).is_none());
-        // A lone marker with no count.
-        assert!(Upcase::parse(&0xFFFFu16.to_le_bytes()).is_none());
+        // A lone marker with no count is the last unit mapping to itself.
+        assert!(Upcase::parse(&0xFFFFu16.to_le_bytes()).is_some());
     }
 
     #[test]
