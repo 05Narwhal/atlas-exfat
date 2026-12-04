@@ -3,7 +3,7 @@
 
 //! The exFAT file allocation table and cluster chains made from it.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use super::boot::Geometry;
 use atlas_fat::chain::{Chain, Run};
@@ -34,7 +34,8 @@ pub enum Next {
 
 /// The first FAT of a volume.
 pub struct ExTable {
-    mem: Option<Vec<u8>>,
+    /// The FAT in memory when it is small enough; the writer keeps it in step.
+    mem: RwLock<Option<Vec<u8>>>,
     source: Arc<dyn BlockSource>,
     offset: u64,
     last_cluster: u32,
@@ -68,7 +69,7 @@ impl ExTable {
             None
         };
         Ok(Self {
-            mem,
+            mem: RwLock::new(mem),
             source,
             offset: geo.fat_offset,
             last_cluster: geo.last_cluster(),
@@ -82,16 +83,56 @@ impl ExTable {
         }
         let at = u64::from(n).saturating_mul(4);
         let mut b = [0u8; 4];
-        if let Some(mem) = &self.mem {
+        let guard = self.mem.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mem) = guard.as_ref() {
             let at = usize::try_from(at).unwrap_or(usize::MAX);
             if let Some(src) = mem.get(at..at.saturating_add(4)) {
                 b.copy_from_slice(src);
             }
         } else {
+            drop(guard);
             self.source
                 .read_at(self.offset.saturating_add(at), &mut b)?;
         }
         Ok(u32::from_le_bytes(b))
+    }
+
+    /// Sets entries in the in-memory copy and returns the spans to write to
+    /// the FAT on the medium: `(byte offset in the FAT, bytes)`, one per run
+    /// of consecutive clusters. Without an in-memory copy (a FAT over
+    /// [`MEM_LIMIT`]) the entries are read from the medium each time, and the
+    /// spans are all there is to do.
+    pub fn apply(&self, edits: &[(u32, u32)]) -> Vec<(u64, Vec<u8>)> {
+        let mut sorted: Vec<(u32, u32)> = edits.to_vec();
+        sorted.sort_by_key(|e| e.0);
+        let mut guard = self.mem.write().unwrap_or_else(PoisonError::into_inner);
+        let mut spans: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut last = None::<u32>;
+        for (n, v) in sorted {
+            if n > self.last_cluster {
+                continue;
+            }
+            let at = u64::from(n).saturating_mul(4);
+            if let Some(mem) = guard.as_mut() {
+                let i = usize::try_from(at).unwrap_or(usize::MAX);
+                if let Some(dst) = mem.get_mut(i..i.saturating_add(4)) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            match spans.last_mut() {
+                Some(span) if last.is_some_and(|l| l.checked_add(1) == Some(n)) => {
+                    span.1.extend_from_slice(&v.to_le_bytes());
+                }
+                _ => spans.push((at, v.to_le_bytes().to_vec())),
+            }
+            last = Some(n);
+        }
+        spans
+    }
+
+    /// The byte offset of the FAT on the medium.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     /// What follows cluster `n`.
@@ -215,6 +256,9 @@ mod tests {
             root_cluster: 2,
             volume_bytes: 512 + 20 * 512,
             serial: 0,
+            fats: 1,
+            volume_flags: 0,
+            percent_in_use: 0,
         }
     }
 

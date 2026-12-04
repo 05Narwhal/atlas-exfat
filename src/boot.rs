@@ -12,6 +12,15 @@ use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 /// Bytes of the boot sector this module reads.
 pub const BOOT_LEN: usize = 512;
 
+/// Byte offset of `VolumeFlags` in the boot sector (outside the boot checksum).
+pub const VOLUME_FLAGS_AT: u64 = 106;
+/// Byte offset of `PercentInUse` in the boot sector (outside the boot checksum).
+pub const PERCENT_IN_USE_AT: u64 = 112;
+/// `VolumeFlags` bit: the volume was not cleanly unmounted.
+pub const FLAG_VOLUME_DIRTY: u16 = 0x0002;
+/// `VolumeFlags` bit: a medium failure was seen.
+pub const FLAG_MEDIA_FAILURE: u16 = 0x0004;
+
 /// Most clusters a volume can have (the spec's `0xFFFFFFF5`).
 pub const MAX_CLUSTERS: u32 = 0xFFFF_FFF5;
 
@@ -38,6 +47,13 @@ pub struct Geometry {
     pub volume_bytes: u64,
     /// Volume serial number.
     pub serial: u32,
+    /// Number of FATs (1, or 2 for TexFAT).
+    pub fats: u8,
+    /// `VolumeFlags` (bit 0 active FAT, bit 1 volume dirty, bit 2 media
+    /// failure).
+    pub volume_flags: u16,
+    /// `PercentInUse` (0..=100, or 0xFF when unknown).
+    pub percent_in_use: u8,
 }
 
 impl Geometry {
@@ -183,6 +199,9 @@ pub fn parse(sector: &[u8]) -> Result<Geometry> {
         root_cluster,
         volume_bytes: sectors(volume_sectors).ok_or_else(|| overflow("volume length"))?,
         serial,
+        fats: sector.get(110).copied().unwrap_or(0),
+        volume_flags: le16(sector, 106),
+        percent_in_use: sector.get(112).copied().unwrap_or(0),
     })
 }
 
