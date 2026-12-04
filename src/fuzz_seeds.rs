@@ -3,13 +3,17 @@
 
 //! Seed inputs for the exFAT fuzz target in `fuzz/`.
 
-use super::test_volume::{crowded, standard};
+use super::test_volume::{blank, crowded, standard};
 
-/// The standard volume and the crowded one, cut after the last cluster in use.
+/// The standard volume and the crowded one, cut after the last cluster in
+/// use, and two blank volumes laid out as `mkfs.exfat` does (the writer's
+/// seeds: they have an up-case table and a bitmap the writer accepts).
 pub fn volumes() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("exfat-standard", standard().trimmed()),
         ("exfat-crowded", crowded().trimmed()),
+        ("exfat-blank-512", blank(512, 300)),
+        ("exfat-blank-4k", blank(4096, 120)),
     ]
 }
 

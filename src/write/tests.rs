@@ -79,6 +79,9 @@ fn every_operation_reads_back_and_survives_a_remount() {
         assert_eq!(read(&fs, f), data.bytes(), "{cs}");
         let tiny = create(&fs, root, "tiny.bin", 3, 1);
         let empty = create(&fs, root, "empty", 0, 0);
+        // An empty file says "allocation possible" and nothing else.
+        assert!(report_of(&target.snapshot()).is_crash_safe());
+        assert!(report_of(&target.snapshot()).problems.iter().all(|p| !p.message.contains("no FAT chain")));
         assert!(read(&fs, empty).is_empty());
         assert_eq!(names(&fs, root), ["New Folder", "empty", "tiny.bin"]);
         // A name that differs by case only is the same name.
@@ -516,6 +519,7 @@ fn outside_images() {
             .map(|n| format!("{under}{n}"))
             .collect();
         op.run(&fs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        try_mark(&fs, &format!("{under}lower.txt")).unwrap();
         let report = fs.writer().unwrap().check().unwrap();
         assert!(report.is_clean() || report.is_crash_safe(), "{name}: {report:?}");
         fs.writer().unwrap().close().unwrap();

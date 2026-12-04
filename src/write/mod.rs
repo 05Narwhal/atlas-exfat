@@ -1006,6 +1006,17 @@ impl ExFatWrite {
     }
 }
 
+/// The stream flags of a file in `runs`: contiguous when it is one run, and
+/// "no FAT chain" is not said of an empty file (as `mkfs.exfat`'s driver does,
+/// and `fsck.exfat` insists).
+fn stream_flags(runs: &[(u32, u32)]) -> u8 {
+    if runs.len() == 1 {
+        FLAG_ALLOC | FLAG_NO_FAT_CHAIN
+    } else {
+        FLAG_ALLOC
+    }
+}
+
 fn put_stamp(set: &mut [u8], at_time: usize, at_tenths: Option<usize>, at_offset: usize, s: Stamp) {
     if let Some(d) = set.get_mut(at_time..at_time.saturating_add(4)) {
         d.copy_from_slice(&s.packed.to_le_bytes());
@@ -1202,11 +1213,7 @@ impl FileSystemWrite for ExFatWrite {
         let runs = self.alloc(st, len.div_ceil(self.cluster_size()))?;
         let first = runs.first().map_or(0, |r| r.0);
         let chained = runs.len() > 1;
-        let flags = if chained {
-            FLAG_ALLOC
-        } else {
-            FLAG_ALLOC | FLAG_NO_FAT_CHAIN
-        };
+        let flags = stream_flags(&runs);
         let result = (|| {
             self.write_data(&runs, data, len, progress)?;
             let f = self.fields(ATTR_ARCHIVE, stamps, flags, first, len);
@@ -1246,11 +1253,7 @@ impl FileSystemWrite for ExFatWrite {
         let runs = self.alloc(st, len.div_ceil(self.cluster_size()))?;
         let first = runs.first().map_or(0, |r| r.0);
         let chained = runs.len() > 1;
-        let flags = if chained {
-            FLAG_ALLOC
-        } else {
-            FLAG_ALLOC | FLAG_NO_FAT_CHAIN
-        };
+        let flags = stream_flags(&runs);
         let modified = self.stamp(times.modified);
         let result = (|| {
             self.write_data(&runs, data, len, progress)?;

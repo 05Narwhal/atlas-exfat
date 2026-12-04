@@ -26,3 +26,10 @@ path = "fuzz_targets/exfat_mount.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "exfat_write"
+path = "fuzz_targets/exfat_write.rs"
+test = false
+doc = false
+bench = false

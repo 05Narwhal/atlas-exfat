@@ -491,6 +491,11 @@ impl Walk<'_> {
                 );
             } else if meta.first_cluster != 0 {
                 self.add(Leftover, format!("{path}: an empty file names a cluster"));
+            } else if meta.contiguous() {
+                self.add(
+                    Leftover,
+                    format!("{path}: an empty file says it has no FAT chain"),
+                );
             }
         }
     }
