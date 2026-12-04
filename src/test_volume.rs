@@ -581,3 +581,96 @@ pub fn crowded() -> Built {
     }
     b.build()
 }
+
+/// A blank volume as `mkfs.exfat` lays one out: a boot region with its
+/// checksum and backup, a FAT with the chains of the bitmap, the up-case table
+/// and the root folder, the root's label, bitmap and up-case entries, and
+/// nothing else. `cluster_bytes` is 512 to 32 768 (a power of two), 512-byte
+/// sectors.
+pub fn blank(cluster_bytes: u32, clusters: u32) -> Vec<u8> {
+    let spc = cluster_bytes / 512;
+    let cs = cluster_bytes as usize;
+    let table = crate::write::small_table();
+    let bitmap_len = (clusters as usize).div_ceil(8);
+    let bm_clusters = bitmap_len.div_ceil(cs) as u32;
+    let up_clusters = table.len().div_ceil(cs) as u32;
+    let (bitmap_c, upcase_c) = (2u32, 2 + bm_clusters);
+    let root_c = upcase_c + up_clusters;
+    let fat_sector = 24u32;
+    let fat_sectors = ((clusters + 2) * 4).div_ceil(512);
+    let heap_sector = (fat_sector + fat_sectors).div_ceil(spc) * spc;
+    let total_sectors = u64::from(heap_sector) + u64::from(clusters) * u64::from(spc);
+    let mut image = vec![0u8; (total_sectors * 512) as usize];
+    let heap = heap_sector as usize * 512;
+    let at = |c: u32| heap + (c as usize - 2) * cs;
+    {
+        let b = &mut image[..512];
+        b[3..11].copy_from_slice(b"EXFAT   ");
+        b[72..80].copy_from_slice(&total_sectors.to_le_bytes());
+        b[80..84].copy_from_slice(&fat_sector.to_le_bytes());
+        b[84..88].copy_from_slice(&fat_sectors.to_le_bytes());
+        b[88..92].copy_from_slice(&heap_sector.to_le_bytes());
+        b[92..96].copy_from_slice(&clusters.to_le_bytes());
+        b[96..100].copy_from_slice(&root_c.to_le_bytes());
+        b[100..104].copy_from_slice(&0x4242_4242u32.to_le_bytes());
+        b[104..106].copy_from_slice(&0x0100u16.to_le_bytes());
+        b[108] = 9;
+        b[109] = spc.trailing_zeros() as u8;
+        b[110] = 1;
+        b[112] = 0xFF;
+        b[510] = 0x55;
+        b[511] = 0xAA;
+    }
+    let fat = fat_sector as usize * 512;
+    let put_fat = |image: &mut Vec<u8>, c: u32, v: u32| {
+        image[fat + c as usize * 4..fat + c as usize * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put_fat(&mut image, 0, 0xFFFF_FFF8);
+    put_fat(&mut image, 1, END);
+    for (first, n) in [(bitmap_c, bm_clusters), (upcase_c, up_clusters), (root_c, 1)] {
+        for i in 0..n {
+            put_fat(&mut image, first + i, if i + 1 == n { END } else { first + i + 1 });
+        }
+    }
+    for c in (bitmap_c..root_c + 1).chain(std::iter::empty()) {
+        let bit = (c - 2) as usize;
+        image[at(bitmap_c) + bit / 8] |= 1 << (bit % 8);
+    }
+    let up_at = at(upcase_c);
+    image[up_at..up_at + table.len()].copy_from_slice(&table);
+    let root_at = at(root_c);
+    let mut label = [0u8; SLOT];
+    label[0] = 0x83;
+    label[1] = 5;
+    for (i, u) in "ATLAS".encode_utf16().enumerate() {
+        label[2 + 2 * i..4 + 2 * i].copy_from_slice(&u.to_le_bytes());
+    }
+    let mut bm = [0u8; SLOT];
+    bm[0] = 0x81;
+    bm[20..24].copy_from_slice(&bitmap_c.to_le_bytes());
+    bm[24..32].copy_from_slice(&(bitmap_len as u64).to_le_bytes());
+    let mut up = [0u8; SLOT];
+    up[0] = 0x82;
+    up[4..8].copy_from_slice(&crate::write::table_checksum_of(&table).to_le_bytes());
+    up[20..24].copy_from_slice(&upcase_c.to_le_bytes());
+    up[24..32].copy_from_slice(&(table.len() as u64).to_le_bytes());
+    image[root_at..root_at + SLOT].copy_from_slice(&label);
+    image[root_at + SLOT..root_at + 2 * SLOT].copy_from_slice(&bm);
+    image[root_at + 2 * SLOT..root_at + 3 * SLOT].copy_from_slice(&up);
+    // The boot checksum and the backup region.
+    let mut sum = 0u32;
+    for (i, &b) in image[..512 * 11].iter().enumerate() {
+        if i == 106 || i == 107 || i == 112 {
+            continue;
+        }
+        sum = (if sum & 1 != 0 { 0x8000_0000u32 } else { 0 })
+            .wrapping_add(sum >> 1)
+            .wrapping_add(u32::from(b));
+    }
+    for i in 0..128 {
+        image[512 * 11 + i * 4..512 * 11 + i * 4 + 4].copy_from_slice(&sum.to_le_bytes());
+    }
+    let (head, tail) = image.split_at_mut(512 * 12);
+    tail[..512 * 12].copy_from_slice(head);
+    image
+}

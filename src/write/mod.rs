@@ -1,10 +1,1499 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Writing exFAT volumes (work in progress: the pieces, not yet the writer).
+//! Writing exFAT volumes.
+//!
+//! [`mount_writable`] gives an [`ExFatWrite`]: the volume as a [`FileSystem`]
+//! (the reader of this crate, sharing the writer's FAT) and as a
+//! [`FileSystemWrite`].
+//!
+//! **Crash order.** exFAT has no journal, so every operation orders its
+//! writes so that a cut leaves only what a checker repairs without losing a
+//! file: clusters are marked in the allocation bitmap (and in the FAT when
+//! the file is not contiguous) before data is written, data before the
+//! entry set, and the set last. A set is written so that one sector write
+//! makes it appear: it is padded to start in a sector it fits in, and the
+//! sector with its primary entry goes last when it spans two. A remove clears
+//! the in-use bits of the set first (the primary first when it spans two
+//! sectors) and frees the clusters after. The checksum of an edited set
+//! changes in the same write as its fields. A contiguous folder that has to
+//! become a chain gets its FAT entries written while it still says "no FAT
+//! chain", and the flag is cleared by the write that edits the set.
+//!
+//! `VolumeDirty` is set while the volume is mounted writable and cleared by
+//! [`FileSystemWrite::close`], with `PercentInUse`; both lie outside the boot
+//! checksum, so the checksum region is never rewritten.
+//!
+//! **Node ids** are the volume offset of the set's primary entry, as in the
+//! reader. A rename or move that has to put the set somewhere else gives it a
+//! new id.
 
-pub mod bitmap;
-pub mod dirs;
-pub mod entries;
+mod bitmap;
+mod check;
+mod dirs;
+mod entries;
 pub mod names;
-pub mod upcase;
+#[cfg(test)]
+mod tests;
+mod upcase;
+
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+pub use check::check;
+
+use atlas_fs_core::error::{CorruptKind, Corruption, Error, IoContext, Location, Result};
+use atlas_fs_core::fs::{
+    AllocationMap, Allowed, CheckReport, DirStream, Extent, FileAttributes, FileSystem,
+    FileSystemWrite, Metadata, NewTimes, NodeId, SetTimes, Stream, Timestamp, VolumeInfo,
+    WriteSupport,
+};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+
+use crate::ExFat;
+use crate::boot::{
+    FLAG_MEDIA_FAILURE, FLAG_VOLUME_DIRTY, Geometry, PERCENT_IN_USE_AT, VOLUME_FLAGS_AT,
+};
+use crate::dir::{
+    ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_SYSTEM, FLAG_NO_FAT_CHAIN, Meta, SLOT, find_bitmap,
+    find_upcase,
+};
+use crate::table::{ExTable, Next};
+use bitmap::Bitmap;
+use dirs::{Dir, MAX_BYTES};
+use entries::{
+    ATTR_ARCHIVE, ATTR_READ_ONLY, FLAG_ALLOC, Fields, Stamp, UNITS_PER_NAME, build_set,
+    set_checksum, slots_for, stamp_of,
+};
+use upcase::{Upcase, table_checksum};
+// What the test volume builder lays out.
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use upcase::{small_table, table_checksum as table_checksum_of};
+
+/// Bytes of file data written at once.
+const CHUNK: usize = 1 << 20;
+/// Folders kept in memory besides the root.
+const KEEP_DIRS: usize = 8;
+/// Bytes of the root folder read at mount to find the system entries.
+const ROOT_SCAN: u64 = 64 * 1024;
+/// The end-of-chain mark of the FAT.
+const EOC: u32 = 0xFFFF_FFFF;
+
+/// How the volume is mounted for writing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteOptions {
+    /// Seconds to add to UTC for the local time exFAT stores (the offset is
+    /// stored beside it).
+    pub utc_offset_secs: i32,
+}
+
+impl WriteOptions {
+    /// Options for a volume in the time zone `utc_offset_secs` east of UTC.
+    pub fn new(utc_offset_secs: i32) -> Self {
+        Self { utc_offset_secs }
+    }
+}
+
+fn refuse(reason: &'static str) -> Error {
+    Error::ReadOnly {
+        reason: reason.into(),
+    }
+}
+
+fn corrupt(what: &'static str, kind: CorruptKind) -> Error {
+    Corruption::new(what, Location::Unspecified, kind).into()
+}
+
+/// What a folder's set said: whether it is contiguous and its length.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    contiguous: bool,
+    len: u64,
+}
+
+struct State {
+    dirs: HashMap<u32, Dir>,
+    /// Folder cluster to the key (first cluster) of the folder that owns it.
+    owners: HashMap<u32, u32>,
+    /// What each known folder's set said.
+    shapes: HashMap<u32, Shape>,
+    /// Folder key to the key of the folder that lists it.
+    parents: HashMap<u32, u32>,
+    bitmap: Bitmap,
+    /// Where to look for free clusters first.
+    hint: u32,
+    /// Clusters in use, kept as operations change them.
+    used: u64,
+    closed: bool,
+}
+
+/// An exFAT volume mounted for writing.
+pub struct ExFatWrite {
+    reader: ExFat,
+    target: Arc<dyn BlockTarget>,
+    geo: Geometry,
+    table: Arc<ExTable>,
+    opts: WriteOptions,
+    upcase: Upcase,
+    state: Mutex<State>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ExFatWrite>();
+};
+
+/// Mounts the exFAT volume in `target` for writing. Nothing is written to a
+/// volume that is refused; a volume that is mounted gets `VolumeDirty` until
+/// [`FileSystemWrite::close`].
+///
+/// Refused, with a reason: a volume not cleanly unmounted or with a medium
+/// failure noted (a checker has to run first), TexFAT (two FATs), an up-case
+/// table whose checksum is wrong, and a medium shorter than the volume.
+pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFatWrite> {
+    let source: Arc<dyn BlockSource> = target.clone();
+    let reader = crate::mount(Arc::clone(&source))?;
+    let geo = reader.geometry().clone();
+    if geo.volume_bytes > source.len() {
+        return Err(refuse(
+            "the device or image is shorter than the volume says",
+        ));
+    }
+    if geo.fats != 1 {
+        return Err(refuse(
+            "this volume is TexFAT (two FATs), which is not written",
+        ));
+    }
+    if geo.volume_flags & 1 != 0 {
+        return Err(refuse("the volume keeps its second FAT as the active one"));
+    }
+    if geo.volume_flags & (FLAG_VOLUME_DIRTY | FLAG_MEDIA_FAILURE) != 0 {
+        return Err(refuse(
+            "the volume was not removed cleanly: run Windows' disk check on it first",
+        ));
+    }
+    let table = Arc::clone(reader.fat_table());
+    let root = reader.root_chain()?;
+    let scan = usize::try_from(root.len().min(ROOT_SCAN)).unwrap_or(0);
+    let mut head = vec![0u8; scan];
+    root.read_at(0, &mut head)?;
+    let (bm_first, bm_len) = find_bitmap(&head).ok_or_else(|| {
+        corrupt(
+            "exFAT root folder",
+            CorruptKind::Other("no allocation bitmap entry"),
+        )
+    })?;
+    let (sum, up_first, up_len) = find_upcase(&head).ok_or_else(|| {
+        corrupt(
+            "exFAT root folder",
+            CorruptKind::Other("no up-case table entry"),
+        )
+    })?;
+    let upcase = load_upcase(&geo, &table, &source, sum, up_first, up_len)?;
+    let bitmap = Bitmap::load(&source, &geo, &table, bm_first, bm_len)?;
+    let used = bitmap.used();
+    let writer = ExFatWrite {
+        reader,
+        target,
+        geo,
+        table,
+        opts,
+        upcase,
+        state: Mutex::new(State {
+            dirs: HashMap::new(),
+            owners: HashMap::new(),
+            shapes: HashMap::new(),
+            parents: HashMap::new(),
+            bitmap,
+            hint: 2,
+            used,
+            closed: false,
+        }),
+    };
+    writer.set_dirty(true)?;
+    Ok(writer)
+}
+
+/// Reads the up-case table and checks its checksum.
+fn load_upcase(
+    geo: &Geometry,
+    table: &Arc<ExTable>,
+    source: &Arc<dyn BlockSource>,
+    checksum: u32,
+    first: u32,
+    len: u64,
+) -> Result<Upcase> {
+    let bad = |what: &'static str| corrupt("exFAT up-case table", CorruptKind::Other(what));
+    if len == 0 || len > upcase::MAX_TABLE_BYTES || len % 2 != 0 {
+        return Err(bad("the table has an impossible length"));
+    }
+    let clusters = len.div_ceil(u64::from(geo.cluster_size));
+    let chain =
+        crate::table::follow(geo, table, Arc::clone(source), first, clusters)?.with_size(len);
+    let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(0)];
+    if chain.broken().is_some() || chain.len() < len {
+        // Allocated as one run without FAT entries.
+        let at = geo
+            .cluster_offset(first)
+            .ok_or_else(|| bad("the table starts outside the heap"))?;
+        source.read_at(at, &mut bytes)?;
+    } else {
+        chain.read_at(0, &mut bytes)?;
+    }
+    if table_checksum(&bytes) != checksum {
+        return Err(refuse(
+            "the up-case table's checksum is wrong: run Windows' disk check on the volume first",
+        ));
+    }
+    Upcase::parse(&bytes).ok_or_else(|| bad("the table maps more than 65 536 units"))
+}
+
+impl ExFatWrite {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cluster_size(&self) -> u64 {
+        u64::from(self.geo.cluster_size)
+    }
+
+    fn cluster_bytes(&self) -> usize {
+        usize::try_from(self.geo.cluster_size).unwrap_or(0)
+    }
+
+    fn sector_slots(&self) -> usize {
+        usize::try_from(self.geo.bytes_per_sector)
+            .unwrap_or(512)
+            .checked_div(SLOT)
+            .unwrap_or(16)
+    }
+
+    fn cluster_slots(&self) -> usize {
+        self.cluster_bytes().checked_div(SLOT).unwrap_or(0)
+    }
+
+    fn root_key(&self) -> u32 {
+        self.geo.root_cluster
+    }
+
+    fn write(&self, at: u64, bytes: &[u8]) -> Result<()> {
+        self.target.write_at(at, bytes)
+    }
+
+    fn offset_of(&self, cluster: u32) -> Result<u64> {
+        self.geo.cluster_offset(cluster).ok_or_else(|| {
+            corrupt(
+                "cluster chain",
+                CorruptKind::Other("a cluster outside the volume"),
+            )
+        })
+    }
+
+    /// Writes the changed FAT spans.
+    fn edit_fat(&self, edits: &[(u32, u32)]) -> Result<()> {
+        for (pos, bytes) in self.table.apply(edits) {
+            self.write(self.table.offset().saturating_add(pos), &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn persist_bitmap(&self, pieces: Vec<(u64, Vec<u8>)>) -> Result<()> {
+        for (at, bytes) in pieces {
+            self.write(at, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Sets or clears `VolumeDirty`.
+    fn set_dirty(&self, dirty: bool) -> Result<()> {
+        let mut b = [0u8; 2];
+        self.target.read_at(VOLUME_FLAGS_AT, &mut b)?;
+        let flags = u16::from_le_bytes(b);
+        let new = if dirty {
+            flags | FLAG_VOLUME_DIRTY
+        } else {
+            flags & !FLAG_VOLUME_DIRTY
+        };
+        if new != flags {
+            self.write(VOLUME_FLAGS_AT, &new.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    // ---- folders ----
+
+    /// The clusters of a chain that starts at `first`: `count` of them when
+    /// the length is known, else up to the end of the chain.
+    fn cluster_list(&self, first: u32, contiguous: bool, count: Option<u64>) -> Result<Vec<u32>> {
+        let most = MAX_BYTES
+            .checked_div(self.cluster_size())
+            .unwrap_or(0)
+            .saturating_add(1);
+        if let Some(n) = count
+            && n > most
+        {
+            return Err(Error::unsupported("a folder over 256 MiB"));
+        }
+        let mut out: Vec<u32> = Vec::new();
+        if contiguous {
+            let n = count.unwrap_or(1);
+            for i in 0..n {
+                let c = u64::from(first).saturating_add(i);
+                let c = u32::try_from(c)
+                    .ok()
+                    .filter(|&c| c <= self.geo.last_cluster());
+                out.push(c.ok_or_else(|| {
+                    corrupt(
+                        "cluster chain",
+                        CorruptKind::Other("a contiguous run past the volume"),
+                    )
+                })?);
+            }
+            return Ok(out);
+        }
+        let mut cur = first;
+        loop {
+            out.push(cur);
+            if count.is_some_and(|n| out.len() as u64 >= n) {
+                return Ok(out);
+            }
+            if out.len() as u64 > most {
+                return Err(Error::unsupported("a folder over 256 MiB"));
+            }
+            match self.table.next(cur)? {
+                Next::Data(n) => cur = n,
+                Next::End if count.is_none() => return Ok(out),
+                _ => {
+                    return Err(corrupt(
+                        "cluster chain",
+                        CorruptKind::Other("a chain runs into a free, bad or invalid cluster"),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn load_dir(&self, st: &mut State, key: u32) -> Result<()> {
+        if st.dirs.contains_key(&key) {
+            return Ok(());
+        }
+        let (contiguous, clusters) = if key == self.root_key() {
+            (false, self.cluster_list(key, false, None)?)
+        } else {
+            let shape = st.shapes.get(&key).copied().ok_or(Error::NotFound {
+                node: u64::from(key),
+            })?;
+            let n = shape.len.div_ceil(self.cluster_size()).max(1);
+            (
+                shape.contiguous,
+                self.cluster_list(key, shape.contiguous, Some(n))?,
+            )
+        };
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for &c in &clusters {
+            let disk = self.offset_of(c)?;
+            match runs.last_mut() {
+                Some((d, l)) if d.checked_add(*l) == Some(disk) => {
+                    *l = l.saturating_add(self.cluster_size());
+                }
+                _ => runs.push((disk, self.cluster_size())),
+            }
+        }
+        let total = runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.1));
+        let mut bytes = vec![0u8; usize::try_from(total).unwrap_or(0)];
+        let mut at = 0usize;
+        for &(disk, len) in &runs {
+            let len = usize::try_from(len).unwrap_or(0);
+            if let Some(dst) = bytes.get_mut(at..at.saturating_add(len)) {
+                self.target.read_bulk(disk, dst)?;
+            }
+            at = at.saturating_add(len);
+        }
+        for &c in &clusters {
+            st.owners.insert(c, key);
+        }
+        let dir = Dir::new(clusters, bytes, runs, contiguous, &self.upcase);
+        // The folders this one lists, for the owner search and the cycle check.
+        for item in dir.items.values() {
+            if let Some(head) = dir.slots(item.first, 2) {
+                let (p, s) = head.split_at(SLOT);
+                if let Some(m) = Meta::parse(p, s)
+                    && m.is_dir()
+                    && m.first_cluster >= 2
+                {
+                    st.parents.insert(m.first_cluster, key);
+                    st.shapes.insert(
+                        m.first_cluster,
+                        Shape {
+                            contiguous: m.contiguous(),
+                            len: m.data_len,
+                        },
+                    );
+                }
+            }
+        }
+        st.dirs.insert(key, dir);
+        Ok(())
+    }
+
+    /// Drops folders from memory beyond [`KEEP_DIRS`].
+    fn trim(&self, st: &mut State) {
+        if st.dirs.len() > KEEP_DIRS.saturating_add(1) {
+            let root = self.root_key();
+            st.dirs.retain(|&k, _| k == root);
+        }
+    }
+
+    fn folder_of(&self, st: &State, off: u64) -> Option<u32> {
+        let rel = off.checked_sub(self.geo.heap_offset)?;
+        let c = u32::try_from(rel.checked_div(self.cluster_size())?)
+            .ok()?
+            .checked_add(2)?;
+        st.owners.get(&c).copied()
+    }
+
+    /// Loads folders from the root, until `done` says stop. A folder that was
+    /// not loaded before and is not what the search wanted is dropped again.
+    fn search(&self, st: &mut State, done: &dyn Fn(&State) -> bool) -> Result<()> {
+        let mut queue = vec![self.root_key()];
+        let mut seen: HashSet<u32> = HashSet::new();
+        while let Some(key) = queue.pop() {
+            if !seen.insert(key) || seen.len() > 1 << 20 {
+                continue;
+            }
+            let was_loaded = st.dirs.contains_key(&key);
+            self.load_dir(st, key)?;
+            if let Some(dir) = st.dirs.get(&key) {
+                for item in dir.items.values() {
+                    if let Some(head) = dir.slots(item.first, 2) {
+                        let (p, s) = head.split_at(SLOT);
+                        if let Some(m) = Meta::parse(p, s)
+                            && m.is_dir()
+                            && m.first_cluster >= 2
+                        {
+                            queue.push(m.first_cluster);
+                        }
+                    }
+                }
+            }
+            if done(st) {
+                return Ok(());
+            }
+            if key != self.root_key() && !was_loaded {
+                st.dirs.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// The key of the folder whose bytes hold the volume offset `off`; that
+    /// folder is loaded.
+    fn owner_of(&self, st: &mut State, off: u64) -> Result<u32> {
+        if self.folder_of(st, off).is_none() {
+            let cluster = off
+                .checked_sub(self.geo.heap_offset)
+                .and_then(|r| r.checked_div(self.cluster_size()))
+                .and_then(|c| u32::try_from(c).ok())
+                .and_then(|c| c.checked_add(2))
+                .ok_or(Error::NotFound { node: off })?;
+            self.search(st, &|s| s.owners.contains_key(&cluster))?;
+        }
+        let key = self
+            .folder_of(st, off)
+            .ok_or(Error::NotFound { node: off })?;
+        self.load_dir(st, key)?;
+        Ok(key)
+    }
+
+    /// The key of the folder `node`.
+    fn dir_key(&self, st: &mut State, node: NodeId) -> Result<u32> {
+        if node.0 == self.reader.root().0 {
+            return Ok(self.root_key());
+        }
+        let m = self.reader.meta_at(node)?;
+        if !m.is_dir() {
+            return Err(Error::NotADirectory { node: node.0 });
+        }
+        if m.first_cluster < 2 {
+            return Err(corrupt(
+                "directory entry",
+                CorruptKind::Other("a folder with no cluster"),
+            ));
+        }
+        st.shapes.insert(
+            m.first_cluster,
+            Shape {
+                contiguous: m.contiguous(),
+                len: m.data_len,
+            },
+        );
+        Ok(m.first_cluster)
+    }
+
+    /// Where the set of the folder `node` lies (its folder's key and first
+    /// slot); `None` for the root.
+    fn home_of(&self, st: &mut State, node: NodeId) -> Result<Option<(u32, usize)>> {
+        if node.0 == self.reader.root().0 {
+            return Ok(None);
+        }
+        let key = self.owner_of(st, node.0)?;
+        let slot = st
+            .dirs
+            .get(&key)
+            .and_then(|d| d.slot_at(node.0))
+            .ok_or(Error::NotFound { node: node.0 })?;
+        Ok(Some((key, slot)))
+    }
+
+    /// Where `node` lives: its folder's key, the first slot of its set, and
+    /// what the set says.
+    fn locate(&self, st: &mut State, node: NodeId) -> Result<(u32, usize, Meta)> {
+        let meta = self.reader.meta_at(node)?;
+        let key = self.owner_of(st, node.0)?;
+        let dir = st.dirs.get(&key).ok_or(Error::NotFound { node: node.0 })?;
+        let slot = dir
+            .slot_at(node.0)
+            .filter(|&s| dir.item_at(s).is_some())
+            .ok_or(Error::NotFound { node: node.0 })?;
+        Ok((key, slot, meta))
+    }
+
+    // ---- space ----
+
+    /// Takes `n` free clusters as runs: one run when the volume has room for
+    /// one (the file is then contiguous), else several, chained in the FAT.
+    /// The bitmap (and the FAT) are written.
+    fn alloc(&self, st: &mut State, n: u64) -> Result<Vec<(u32, u32)>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let free = u64::from(st.bitmap.clusters()).saturating_sub(st.used);
+        let full = |free: u64| Error::NoSpace {
+            needed: n.saturating_mul(self.cluster_size()),
+            free: free.saturating_mul(self.cluster_size()),
+            what: "volume full",
+        };
+        if n > free {
+            return Err(full(free));
+        }
+        let want = u32::try_from(n).map_err(|_| full(free))?;
+        let end = st.bitmap.clusters().saturating_add(2);
+        let hint = st.hint.max(2);
+        let whole = st
+            .bitmap
+            .find_run(want, hint, end)
+            .or_else(|| st.bitmap.find_run(want, 2, hint.saturating_add(want)));
+        let runs = match whole {
+            Some(first) => vec![(first, want)],
+            None => st.bitmap.free_runs(n, hint),
+        };
+        let got: u64 = runs.iter().map(|r| u64::from(r.1)).sum();
+        if got < n {
+            return Err(full(got));
+        }
+        self.mark(st, &runs, true)?;
+        if runs.len() > 1 {
+            self.chain(&runs)?;
+        }
+        if let Some(&(first, len)) = runs.last() {
+            st.hint = first.saturating_add(len);
+            if st.hint > self.geo.last_cluster() {
+                st.hint = 2;
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Sets or clears the bitmap bits of `runs` and writes them.
+    fn mark(&self, st: &mut State, runs: &[(u32, u32)], used: bool) -> Result<()> {
+        for &(first, len) in runs {
+            let pieces = st.bitmap.set(first, len, used);
+            self.persist_bitmap(pieces)?;
+            st.used = if used {
+                st.used.saturating_add(u64::from(len))
+            } else {
+                st.used.saturating_sub(u64::from(len))
+            };
+        }
+        Ok(())
+    }
+
+    /// Writes FAT entries linking `runs` in order into one chain.
+    fn chain(&self, runs: &[(u32, u32)]) -> Result<()> {
+        let mut edits: Vec<(u32, u32)> = Vec::new();
+        let mut prev: Option<u32> = None;
+        for &(first, len) in runs {
+            for c in first..first.saturating_add(len) {
+                if let Some(p) = prev {
+                    edits.push((p, c));
+                }
+                prev = Some(c);
+            }
+        }
+        if let Some(p) = prev {
+            edits.push((p, EOC));
+        }
+        self.edit_fat(&edits)
+    }
+
+    /// The clusters a set says it has, as runs, and whether they are chained
+    /// in the FAT.
+    fn runs_of(&self, m: &Meta) -> Result<(Vec<(u32, u32)>, bool)> {
+        let n = m.data_len.div_ceil(self.cluster_size());
+        if n == 0 || m.first_cluster < 2 {
+            return Ok((Vec::new(), false));
+        }
+        if m.contiguous() {
+            let len = u32::try_from(n)
+                .ok()
+                .filter(|&l| {
+                    m.first_cluster
+                        .checked_add(l)
+                        .is_some_and(|e| e <= self.geo.last_cluster().saturating_add(1))
+                })
+                .ok_or_else(|| {
+                    corrupt("exFAT file", CorruptKind::Other("a run past the volume"))
+                })?;
+            return Ok((vec![(m.first_cluster, len)], false));
+        }
+        let list = self.cluster_list(m.first_cluster, false, Some(n))?;
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for c in list {
+            match runs.last_mut() {
+                Some(last) if last.0.saturating_add(last.1) == c => {
+                    last.1 = last.1.saturating_add(1);
+                }
+                _ => runs.push((c, 1)),
+            }
+        }
+        Ok((runs, true))
+    }
+
+    /// Gives back clusters: their FAT entries first (when chained), then the
+    /// bitmap.
+    fn release(&self, st: &mut State, runs: &[(u32, u32)], chained: bool) -> Result<()> {
+        if chained {
+            let mut edits: Vec<(u32, u32)> = Vec::new();
+            for &(first, len) in runs {
+                for c in first..first.saturating_add(len) {
+                    edits.push((c, 0));
+                }
+            }
+            self.edit_fat(&edits)?;
+        }
+        self.mark(st, runs, false)?;
+        if let Some(&(first, _)) = runs.first() {
+            st.hint = st.hint.min(first).max(2);
+        }
+        Ok(())
+    }
+
+    /// Streams `len` bytes from `data` into `runs` (zero-padded to the end of
+    /// the last cluster).
+    fn write_data(
+        &self,
+        runs: &[(u32, u32)],
+        data: &mut dyn std::io::Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let cs = self.cluster_bytes().max(1);
+        let piece = (CHUNK.checked_div(cs).unwrap_or(1).max(1)).saturating_mul(cs);
+        let mut buf = vec![0u8; piece];
+        let mut done = 0u64;
+        for &(first, count) in runs {
+            let base = self.offset_of(first)?;
+            let total = u64::from(count).saturating_mul(self.cluster_size());
+            let mut pos = 0u64;
+            while pos < total {
+                let span = total.saturating_sub(pos).min(piece as u64);
+                let want = span.min(len.saturating_sub(done));
+                let n = usize::try_from(span).unwrap_or(0);
+                let out = buf.get_mut(..n).unwrap_or(&mut []);
+                let take = usize::try_from(want).unwrap_or(0).min(out.len());
+                let (filled, zero) = out.split_at_mut(take);
+                data.read_exact(filled).map_err(|e| {
+                    Error::io(
+                        IoContext::Read {
+                            offset: done,
+                            len: want,
+                        },
+                        e,
+                    )
+                })?;
+                zero.fill(0);
+                self.write(base.saturating_add(pos), out)?;
+                done = done.saturating_add(want);
+                pos = pos.saturating_add(span);
+                if progress(done).is_break() {
+                    return Err(Error::Cancelled);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- entry sets ----
+
+    fn now(&self) -> Timestamp {
+        Timestamp::from_system_time(std::time::SystemTime::now())
+    }
+
+    fn stamp(&self, t: Option<Timestamp>) -> Stamp {
+        stamp_of(t.unwrap_or_else(|| self.now()), self.opts.utc_offset_secs)
+    }
+
+    fn name_hash(&self, units: &[u16]) -> u16 {
+        self.upcase.hash(units)
+    }
+
+    /// Writes slots `first..first + count` of a folder to the volume, one
+    /// sector at a time. The sector holding the primary entry goes last when
+    /// `primary_last` (a set being made or changed), first when not (one being
+    /// deleted).
+    fn write_set(&self, dir: &Dir, first: usize, count: usize, primary_last: bool) -> Result<()> {
+        let sector = usize::try_from(self.geo.bytes_per_sector)
+            .unwrap_or(512)
+            .max(SLOT);
+        let start = first.saturating_mul(SLOT);
+        let end = first.saturating_add(count).saturating_mul(SLOT);
+        let mut chunks: Vec<(usize, usize)> = Vec::new();
+        let mut at = start;
+        while at < end {
+            let next = (at.checked_div(sector).unwrap_or(0).saturating_add(1))
+                .saturating_mul(sector)
+                .min(end);
+            chunks.push((at, next));
+            at = next;
+        }
+        if primary_last {
+            chunks.rotate_left(1);
+        }
+        for (a, b) in chunks {
+            for (disk, range) in dir.pieces(a, b.saturating_sub(a)) {
+                self.write(disk, dir.bytes.get(range).unwrap_or(&[]))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrites the set at `first` after `f` changed its bytes, with the
+    /// checksum made right. Everything but what `f` touches (vendor entries
+    /// included) is kept.
+    fn edit_set(
+        &self,
+        st: &mut State,
+        key: u32,
+        first: usize,
+        f: &mut dyn FnMut(&mut Vec<u8>),
+    ) -> Result<()> {
+        let dir = st.dirs.get_mut(&key).ok_or(Error::NotFound {
+            node: u64::from(key),
+        })?;
+        let count = dir
+            .item_at(first)
+            .map(|i| i.count)
+            .ok_or(Error::NotFound { node: 0 })?;
+        let mut set = dir
+            .slots(first, count)
+            .ok_or(Error::NotFound { node: 0 })?
+            .to_vec();
+        f(&mut set);
+        let sum = set_checksum(&set);
+        if let Some(dst) = set.get_mut(2..4) {
+            dst.copy_from_slice(&sum.to_le_bytes());
+        }
+        dir.put(first, &set);
+        self.write_set(dir, first, count, true)
+    }
+
+    /// Marks the set at `first` deleted: the in-use bits cleared, the primary
+    /// first.
+    fn delete_set(&self, st: &mut State, key: u32, first: usize) -> Result<()> {
+        let dir = st.dirs.get_mut(&key).ok_or(Error::NotFound {
+            node: u64::from(key),
+        })?;
+        let count = dir
+            .item_at(first)
+            .map(|i| i.count)
+            .ok_or(Error::NotFound { node: 0 })?;
+        for s in first..first.saturating_add(count) {
+            if let Some(b) = dir.bytes.get_mut(s.saturating_mul(SLOT)) {
+                *b &= 0x7F;
+            }
+        }
+        self.write_set(dir, first, count, false)?;
+        dir.remove_item(first);
+        dir.holes = true;
+        Ok(())
+    }
+
+    /// Adds a folder cluster. `home` is where the folder's own set is (its
+    /// length is updated there); `None` for the root.
+    fn grow_dir(&self, st: &mut State, key: u32, home: Option<(u32, usize)>) -> Result<()> {
+        let (last, contiguous, size, clusters) = {
+            let dir = st.dirs.get(&key).ok_or(Error::NotFound {
+                node: u64::from(key),
+            })?;
+            (
+                dir.clusters.last().copied().ok_or_else(|| {
+                    corrupt("folder", CorruptKind::Other("a folder with no clusters"))
+                })?,
+                dir.contiguous,
+                dir.len(),
+                dir.clusters.clone(),
+            )
+        };
+        if size.saturating_add(self.cluster_size()) > MAX_BYTES {
+            return Err(Error::NoSpace {
+                needed: 1,
+                free: 0,
+                what: "folder full",
+            });
+        }
+        let next = last.saturating_add(1);
+        let adjacent = contiguous && home.is_some() && st.bitmap.is_free_run(next, 1);
+        let new = if adjacent {
+            self.mark(st, &[(next, 1)], true)?;
+            next
+        } else {
+            self.alloc(st, 1)?.first().map(|r| r.0).ok_or(Error::NoSpace {
+                needed: self.cluster_size(),
+                free: 0,
+                what: "volume full",
+            })?
+        };
+        let disk = self.offset_of(new)?;
+        self.write(disk, &vec![0u8; self.cluster_bytes()])?;
+        let mut still_contiguous = adjacent;
+        if !adjacent {
+            // The chain: the old clusters (a contiguous folder has no FAT
+            // entries yet) linked to the new one, which ends it.
+            let mut edits: Vec<(u32, u32)> = Vec::new();
+            if contiguous {
+                for pair in clusters.windows(2) {
+                    if let [a, b] = pair {
+                        edits.push((*a, *b));
+                    }
+                }
+            }
+            edits.push((last, new));
+            edits.push((new, EOC));
+            self.edit_fat(&edits)?;
+            still_contiguous = false;
+        }
+        if let Some((pkey, pfirst)) = home {
+            let new_len = size.saturating_add(self.cluster_size());
+            let clear = contiguous && !still_contiguous;
+            self.edit_set(st, pkey, pfirst, &mut |set: &mut Vec<u8>| {
+                if let Some(stream) = set.get_mut(SLOT..2 * SLOT) {
+                    if clear && let Some(f) = stream.get_mut(1) {
+                        *f &= !FLAG_NO_FAT_CHAIN;
+                    }
+                    if let Some(d) = stream.get_mut(8..16) {
+                        d.copy_from_slice(&new_len.to_le_bytes());
+                    }
+                    if let Some(d) = stream.get_mut(24..32) {
+                        d.copy_from_slice(&new_len.to_le_bytes());
+                    }
+                }
+            })?;
+            st.shapes.insert(
+                key,
+                Shape {
+                    contiguous: still_contiguous,
+                    len: new_len,
+                },
+            );
+        }
+        st.owners.insert(new, key);
+        if let Some(dir) = st.dirs.get_mut(&key) {
+            dir.contiguous = still_contiguous;
+            dir.extend(&[(new, disk)], self.cluster_size());
+        }
+        Ok(())
+    }
+
+    /// Puts a set into a folder and returns its first slot. A set is placed
+    /// where one sector write makes it appear; the slots skipped to get there
+    /// are marked unused first.
+    fn add_set(
+        &self,
+        st: &mut State,
+        key: u32,
+        home: Option<(u32, usize)>,
+        name_key: Vec<u16>,
+        set: &[u8],
+    ) -> Result<usize> {
+        let n = set.len().checked_div(SLOT).unwrap_or(0);
+        let start = loop {
+            let dir = st.dirs.get(&key).ok_or(Error::NotFound {
+                node: u64::from(key),
+            })?;
+            if let Some(s) = dir.find_room(n, self.sector_slots(), self.cluster_slots()) {
+                break s;
+            }
+            self.grow_dir(st, key, home)?;
+        };
+        let dir = st.dirs.get_mut(&key).ok_or(Error::NotFound {
+            node: u64::from(key),
+        })?;
+        if start > dir.end {
+            // Unused slots up to the set, written before it.
+            let from = dir.end;
+            let pad = start.saturating_sub(from);
+            let mut bytes = vec![0u8; pad.saturating_mul(SLOT)];
+            for slot in bytes.chunks_mut(SLOT) {
+                if let Some(b) = slot.first_mut() {
+                    *b = 0x05;
+                }
+            }
+            dir.put(from, &bytes);
+            dir.holes = true;
+            dir.end = start;
+            self.write_set(dir, from, pad, false)?;
+        }
+        dir.put(start, set);
+        self.write_set(dir, start, n, true)?;
+        dir.add_item(name_key, start, n);
+        Ok(start)
+    }
+
+    fn node_of(&self, dir: &Dir, slot: usize) -> Result<NodeId> {
+        dir.slot_offset(slot)
+            .map(NodeId)
+            .ok_or_else(|| corrupt("folder", CorruptKind::Other("a slot outside the folder")))
+    }
+
+    /// Checks a name against the volume and a folder; gives the units and the
+    /// key to index it by.
+    fn plan(&self, dir: &Dir, name: &str, ignore: Option<usize>) -> Result<(Vec<u16>, Vec<u16>)> {
+        let units = names::validate(name)?;
+        if slots_for(units.len()) > self.cluster_slots() {
+            return Err(Error::InvalidName {
+                reason: "the name needs more directory entries than a cluster holds".into(),
+            });
+        }
+        let key = self.upcase.key(&units);
+        if let Some(hit) = dir.items.get(&key)
+            && Some(hit.first) != ignore
+        {
+            return Err(Error::AlreadyExists {
+                name: name.to_owned(),
+            });
+        }
+        Ok((units, key))
+    }
+
+    fn fields(
+        &self,
+        attr: u16,
+        (created, modified): (Stamp, Stamp),
+        flags: u8,
+        first: u32,
+        len: u64,
+    ) -> Fields {
+        Fields {
+            attr,
+            created,
+            modified,
+            accessed: modified,
+            flags,
+            first,
+            len,
+        }
+    }
+}
+
+fn put_stamp(set: &mut [u8], at_time: usize, at_tenths: Option<usize>, at_offset: usize, s: Stamp) {
+    if let Some(d) = set.get_mut(at_time..at_time.saturating_add(4)) {
+        d.copy_from_slice(&s.packed.to_le_bytes());
+    }
+    if let Some(i) = at_tenths
+        && let Some(b) = set.get_mut(i)
+    {
+        *b = s.tenths;
+    }
+    if let Some(b) = set.get_mut(at_offset) {
+        *b = s.offset;
+    }
+}
+
+/// The three times of a set's primary entry.
+fn patch_times(
+    set: &mut [u8],
+    created: Option<Stamp>,
+    modified: Option<Stamp>,
+    accessed: Option<Stamp>,
+) {
+    if let Some(s) = created {
+        put_stamp(set, 8, Some(20), 22, s);
+    }
+    if let Some(s) = modified {
+        put_stamp(set, 12, Some(21), 23, s);
+    }
+    if let Some(s) = accessed {
+        put_stamp(set, 16, None, 24, s);
+    }
+}
+
+/// The name entries (the bytes after the stream slot) for `units`.
+fn name_entries(units: &[u16]) -> Vec<u8> {
+    let zero = Stamp {
+        packed: 0,
+        tenths: 0,
+        offset: 0,
+    };
+    let f = Fields {
+        attr: 0,
+        created: zero,
+        modified: zero,
+        accessed: zero,
+        flags: 0,
+        first: 0,
+        len: 0,
+    };
+    build_set(units, 0, &f)
+        .get(2usize.saturating_mul(SLOT)..)
+        .unwrap_or(&[])
+        .to_vec()
+}
+
+impl FileSystem for ExFatWrite {
+    fn info(&self) -> VolumeInfo {
+        let mut info = self.reader.info();
+        let st = self.lock();
+        let free = u64::from(self.geo.cluster_count).saturating_sub(st.used);
+        info.free_bytes = Some(free.saturating_mul(self.cluster_size()));
+        info
+    }
+    fn root(&self) -> NodeId {
+        self.reader.root()
+    }
+    fn metadata(&self, node: NodeId) -> Result<Metadata> {
+        self.reader.metadata(node)
+    }
+    fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<NodeId>> {
+        self.reader.lookup(dir, name)
+    }
+    fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
+        self.reader.read_dir(dir)
+    }
+    fn extents(&self, node: NodeId, stream: Stream) -> Result<Vec<Extent>> {
+        self.reader.extents(node, stream)
+    }
+    fn allocation_map(&self, buckets: usize) -> Result<AllocationMap> {
+        self.reader.allocation_map(buckets)
+    }
+    fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
+        self.reader.open(node, stream)
+    }
+    fn writer(&self) -> Option<&dyn FileSystemWrite> {
+        Some(self)
+    }
+}
+
+fn no(reason: &'static str) -> Allowed {
+    Allowed::No(reason.into())
+}
+
+impl FileSystemWrite for ExFatWrite {
+    fn write_support(&self, node: NodeId) -> WriteSupport {
+        let mut s = WriteSupport::all();
+        if node.0 == self.reader.root().0 {
+            s.rename = no("the root folder cannot be renamed");
+            s.remove = no("the root folder cannot be removed");
+            s.overwrite = no("a folder has no data to replace");
+            return s;
+        }
+        match self.reader.meta_at(node) {
+            Ok(m) if m.is_dir() => s.overwrite = no("a folder has no data to replace"),
+            Ok(_) => s.create = no("a file cannot hold files"),
+            Err(_) => return WriteSupport::none("not an item of this volume"),
+        }
+        s
+    }
+
+    fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let pkey = self.dir_key(st, parent)?;
+        self.load_dir(st, pkey)?;
+        let home = self.home_of(st, parent)?;
+        let (units, key) = {
+            let dir = st
+                .dirs
+                .get(&pkey)
+                .ok_or(Error::NotFound { node: parent.0 })?;
+            self.plan(dir, name, None)?
+        };
+        let stamps = (
+            self.stamp(times.created),
+            self.stamp(times.modified.or(times.created)),
+        );
+        let runs = self.alloc(st, 1)?;
+        let cluster = runs.first().map(|r| r.0).ok_or(Error::NoSpace {
+            needed: self.cluster_size(),
+            free: 0,
+            what: "volume full",
+        })?;
+        let result = (|| {
+            self.write(self.offset_of(cluster)?, &vec![0u8; self.cluster_bytes()])?;
+            let f = self.fields(
+                ATTR_DIRECTORY,
+                stamps,
+                FLAG_ALLOC | FLAG_NO_FAT_CHAIN,
+                cluster,
+                self.cluster_size(),
+            );
+            let set = build_set(&units, self.name_hash(&units), &f);
+            self.add_set(st, pkey, home, key, &set)
+        })();
+        let slot = match result {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self.release(st, &runs, false);
+                return Err(e);
+            }
+        };
+        let node = self.node_of(
+            st.dirs.get(&pkey).ok_or(Error::NotFound { node: 0 })?,
+            slot,
+        )?;
+        st.owners.insert(cluster, cluster);
+        st.parents.insert(cluster, pkey);
+        st.shapes.insert(
+            cluster,
+            Shape {
+                contiguous: true,
+                len: self.cluster_size(),
+            },
+        );
+        self.trim(st);
+        Ok(node)
+    }
+
+    fn create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let pkey = self.dir_key(st, parent)?;
+        self.load_dir(st, pkey)?;
+        let home = self.home_of(st, parent)?;
+        let (units, key) = {
+            let dir = st
+                .dirs
+                .get(&pkey)
+                .ok_or(Error::NotFound { node: parent.0 })?;
+            self.plan(dir, name, None)?
+        };
+        let stamps = (
+            self.stamp(times.created),
+            self.stamp(times.modified.or(times.created)),
+        );
+        let runs = self.alloc(st, len.div_ceil(self.cluster_size()))?;
+        let first = runs.first().map_or(0, |r| r.0);
+        let chained = runs.len() > 1;
+        let flags = if chained {
+            FLAG_ALLOC
+        } else {
+            FLAG_ALLOC | FLAG_NO_FAT_CHAIN
+        };
+        let result = (|| {
+            self.write_data(&runs, data, len, progress)?;
+            let f = self.fields(ATTR_ARCHIVE, stamps, flags, first, len);
+            let set = build_set(&units, self.name_hash(&units), &f);
+            self.add_set(st, pkey, home, key, &set)
+        })();
+        let slot = match result {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self.release(st, &runs, chained);
+                return Err(e);
+            }
+        };
+        let node = self.node_of(
+            st.dirs.get(&pkey).ok_or(Error::NotFound { node: 0 })?,
+            slot,
+        )?;
+        self.trim(st);
+        Ok(node)
+    }
+
+    fn overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let (key, slot, meta) = self.locate(st, node)?;
+        if meta.is_dir() {
+            return Err(Error::IsADirectory { node: node.0 });
+        }
+        let (old_runs, old_chained) = self.runs_of(&meta)?;
+        let runs = self.alloc(st, len.div_ceil(self.cluster_size()))?;
+        let first = runs.first().map_or(0, |r| r.0);
+        let chained = runs.len() > 1;
+        let flags = if chained {
+            FLAG_ALLOC
+        } else {
+            FLAG_ALLOC | FLAG_NO_FAT_CHAIN
+        };
+        let modified = self.stamp(times.modified);
+        let result = (|| {
+            self.write_data(&runs, data, len, progress)?;
+            self.edit_set(st, key, slot, &mut |set: &mut Vec<u8>| {
+                if let Some(a) = set.get_mut(4..6) {
+                    let attr = u16::from_le_bytes([
+                        a.first().copied().unwrap_or(0),
+                        a.get(1).copied().unwrap_or(0),
+                    ]);
+                    a.copy_from_slice(&(attr | ATTR_ARCHIVE).to_le_bytes());
+                }
+                patch_times(set, None, Some(modified), Some(modified));
+                if let Some(stream) = set.get_mut(SLOT..2 * SLOT) {
+                    if let Some(f) = stream.get_mut(1) {
+                        *f = flags;
+                    }
+                    if let Some(d) = stream.get_mut(8..16) {
+                        d.copy_from_slice(&len.to_le_bytes());
+                    }
+                    if let Some(d) = stream.get_mut(20..24) {
+                        d.copy_from_slice(&first.to_le_bytes());
+                    }
+                    if let Some(d) = stream.get_mut(24..32) {
+                        d.copy_from_slice(&len.to_le_bytes());
+                    }
+                }
+            })
+        })();
+        if let Err(e) = result {
+            let _ = self.release(st, &runs, chained);
+            return Err(e);
+        }
+        self.release(st, &old_runs, old_chained)?;
+        self.trim(st);
+        Ok(())
+    }
+
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let (key, slot, meta) = self.locate(st, node)?;
+        let nkey = self.dir_key(st, new_parent)?;
+        self.load_dir(st, nkey)?;
+        let home = self.home_of(st, new_parent)?;
+        let same_dir = key == nkey;
+        if meta.is_dir() && !same_dir {
+            // Not into itself or below.
+            let mut cur = nkey;
+            for _ in 0..4096 {
+                if cur == meta.first_cluster {
+                    return Err(Error::InvalidName {
+                        reason: "a folder cannot move into itself".into(),
+                    });
+                }
+                if cur == self.root_key() {
+                    break;
+                }
+                if !st.parents.contains_key(&cur) {
+                    self.search(st, &|s| s.parents.contains_key(&cur))?;
+                }
+                let Some(&up) = st.parents.get(&cur) else {
+                    return Err(Error::NotFound {
+                        node: u64::from(cur),
+                    });
+                };
+                cur = up;
+            }
+        }
+        let (units, name_key) = {
+            let dir = st
+                .dirs
+                .get(&nkey)
+                .ok_or(Error::NotFound { node: new_parent.0 })?;
+            self.plan(dir, new_name, if same_dir { Some(slot) } else { None })?
+        };
+        let old_set = {
+            let dir = st.dirs.get(&key).ok_or(Error::NotFound { node: node.0 })?;
+            let count = dir
+                .item_at(slot)
+                .map(|i| i.count)
+                .ok_or(Error::NotFound { node: node.0 })?;
+            dir.slots(slot, count)
+                .ok_or(Error::NotFound { node: node.0 })?
+                .to_vec()
+        };
+        let old_names =
+            usize::from(old_set.get(SLOT + 3).copied().unwrap_or(0)).div_ceil(UNITS_PER_NAME);
+        let extras = old_set
+            .get(old_names.saturating_add(2).saturating_mul(SLOT)..)
+            .unwrap_or(&[]);
+        let mut set: Vec<u8> = old_set.get(..2 * SLOT).unwrap_or(&[]).to_vec();
+        set.extend_from_slice(&name_entries(&units));
+        set.extend_from_slice(extras);
+        let total = set.len().checked_div(SLOT).unwrap_or(0);
+        if let Some(b) = set.get_mut(1) {
+            *b = u8::try_from(total.saturating_sub(1)).unwrap_or(0);
+        }
+        if let Some(b) = set.get_mut(SLOT + 3) {
+            *b = u8::try_from(units.len()).unwrap_or(0);
+        }
+        if let Some(d) = set.get_mut(SLOT + 4..SLOT + 6) {
+            d.copy_from_slice(&self.name_hash(&units).to_le_bytes());
+        }
+        let sum = set_checksum(&set);
+        if let Some(d) = set.get_mut(2..4) {
+            d.copy_from_slice(&sum.to_le_bytes());
+        }
+        let old_n = old_set.len().checked_div(SLOT).unwrap_or(0);
+        let sector = self.sector_slots();
+        let in_place = same_dir
+            && total == old_n
+            && slot.checked_div(sector)
+                == slot
+                    .saturating_add(total)
+                    .saturating_sub(1)
+                    .checked_div(sector);
+        if in_place {
+            let dir = st.dirs.get_mut(&key).ok_or(Error::NotFound { node: 0 })?;
+            dir.put(slot, &set);
+            self.write_set(dir, slot, total, true)?;
+            dir.remove_item(slot);
+            dir.add_item(name_key, slot, total);
+            return Ok(());
+        }
+        // The new set first, the old one marked deleted after.
+        self.add_set(st, nkey, home, name_key, &set)?;
+        self.delete_set(st, key, slot)?;
+        self.trim(st);
+        Ok(())
+    }
+
+    fn remove(&self, node: NodeId) -> Result<()> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        if node.0 == self.reader.root().0 {
+            return Err(Error::InvalidName {
+                reason: "the root folder cannot be removed".into(),
+            });
+        }
+        let (key, slot, meta) = self.locate(st, node)?;
+        if meta.is_dir() {
+            let own = meta.first_cluster;
+            st.shapes.insert(
+                own,
+                Shape {
+                    contiguous: meta.contiguous(),
+                    len: meta.data_len,
+                },
+            );
+            self.load_dir(st, own)?;
+            if !st.dirs.get(&own).is_some_and(|d| d.items.is_empty()) {
+                return Err(Error::NotEmpty);
+            }
+            if let Some(d) = st.dirs.remove(&own) {
+                for c in d.clusters {
+                    st.owners.remove(&c);
+                }
+            }
+            st.shapes.remove(&own);
+            st.parents.remove(&own);
+        }
+        let (runs, chained) = self.runs_of(&meta)?;
+        self.delete_set(st, key, slot)?;
+        self.release(st, &runs, chained)?;
+        self.trim(st);
+        Ok(())
+    }
+
+    fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let key = self.dir_key(st, parent)?;
+        self.load_dir(st, key)?;
+        let dir = st
+            .dirs
+            .get(&key)
+            .ok_or(Error::NotFound { node: parent.0 })?;
+        self.plan(dir, name, None).map(|_| ())
+    }
+
+    fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let (key, slot, _) = self.locate(st, node)?;
+        let off = self.opts.utc_offset_secs;
+        let (c, m, a) = (
+            times.created.map(|t| stamp_of(t, off)),
+            times.modified.map(|t| stamp_of(t, off)),
+            times.accessed.map(|t| stamp_of(t, off)),
+        );
+        self.edit_set(st, key, slot, &mut |set: &mut Vec<u8>| {
+            patch_times(set, c, m, a);
+        })
+    }
+
+    fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let (key, slot, meta) = self.locate(st, node)?;
+        let mut attr = meta.attr & ATTR_DIRECTORY;
+        for (flag, bit) in [
+            (FileAttributes::READ_ONLY, ATTR_READ_ONLY),
+            (FileAttributes::HIDDEN, ATTR_HIDDEN),
+            (FileAttributes::SYSTEM, ATTR_SYSTEM),
+            (FileAttributes::ARCHIVE, ATTR_ARCHIVE),
+        ] {
+            if attributes.has(flag) && !(meta.is_dir() && bit == ATTR_ARCHIVE) {
+                attr |= bit;
+            }
+        }
+        self.edit_set(st, key, slot, &mut |set: &mut Vec<u8>| {
+            if let Some(a) = set.get_mut(4..6) {
+                a.copy_from_slice(&attr.to_le_bytes());
+            }
+        })
+    }
+
+    fn check(&self) -> Result<CheckReport> {
+        // Held so that no write moves the volume under the check.
+        let st = self.lock();
+        let source: Arc<dyn BlockSource> = self.target.clone();
+        check::run(source, !st.closed)
+    }
+
+    fn close(&self) -> Result<()> {
+        let mut st = self.lock();
+        if st.closed {
+            return Ok(());
+        }
+        let total = u64::from(self.geo.cluster_count).max(1);
+        let pct = u8::try_from(
+            st.used
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100),
+        )
+        .unwrap_or(0xFF);
+        self.write(PERCENT_IN_USE_AT, &[pct])?;
+        self.target.flush()?;
+        self.set_dirty(false)?;
+        self.target.flush()?;
+        st.closed = true;
+        Ok(())
+    }
+}

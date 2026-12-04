@@ -36,6 +36,8 @@ pub struct Dir {
     pub contiguous: bool,
     /// Folded names to their sets.
     pub items: HashMap<Vec<u16>, Item>,
+    /// The first slot of a set to its folded name.
+    pub by_first: HashMap<usize, Vec<u16>>,
     /// The first slot of the unused tail (a zero type byte).
     pub end: usize,
     /// Some slot below `end` is free (a deleted set).
@@ -64,6 +66,7 @@ impl Dir {
             runs,
             contiguous,
             items: HashMap::new(),
+            by_first: HashMap::new(),
             end: 0,
             holes: false,
         };
@@ -115,6 +118,7 @@ impl Dir {
     /// Reads the names from the bytes.
     pub fn scan(&mut self, upcase: &Upcase) {
         self.items.clear();
+        self.by_first.clear();
         self.end = self.capacity();
         self.holes = false;
         let mut i = 0usize;
@@ -129,14 +133,16 @@ impl Dir {
                 i = i.saturating_add(1);
                 continue;
             }
-            if t == TYPE_FILE {
-                if let Some((name, count)) = self.set_name(i) {
-                    self.items
-                        .entry(upcase.key(&name))
-                        .or_insert(Item { first: i, count });
-                    i = i.saturating_add(count);
-                    continue;
+            if t == TYPE_FILE
+                && let Some((name, count)) = self.set_name(i)
+            {
+                let key = upcase.key(&name);
+                if !self.items.contains_key(&key) {
+                    self.by_first.insert(i, key.clone());
+                    self.items.insert(key, Item { first: i, count });
                 }
+                i = i.saturating_add(count);
+                continue;
                 // A set that is not well formed: its primary is skipped.
             }
             i = i.saturating_add(1);
@@ -204,17 +210,20 @@ impl Dir {
     }
 
     /// Where `n` slots can go: a run of free slots (when one fits within one
-    /// sector of `sector_slots` slots), else the unused tail. `None` when the
-    /// folder has no room: it has to grow.
-    pub fn find_room(&self, n: usize, sector_slots: usize) -> Option<usize> {
-        if self.holes && n <= sector_slots {
+    /// sector of `sector_slots` slots), else the unused tail, moved up to the
+    /// next sector (when the set would cross one, or is longer than one) or
+    /// cluster (`cluster_slots` slots) boundary so that a set never crosses
+    /// one it need not. `None` when the folder has no room: it has to grow.
+    pub fn find_room(&self, n: usize, sector_slots: usize, cluster_slots: usize) -> Option<usize> {
+        let (s, c) = (sector_slots.max(1), cluster_slots.max(1));
+        if self.holes && n <= s {
             let mut run = 0usize;
-            for s in 0..self.end {
-                if type_at(&self.bytes, s) & 0x80 == 0 {
+            for slot in 0..self.end {
+                if type_at(&self.bytes, slot) & 0x80 == 0 {
                     run = run.saturating_add(1);
                     if run >= n {
-                        let start = s.saturating_add(1).saturating_sub(n);
-                        if start / sector_slots == s / sector_slots {
+                        let start = slot.saturating_add(1).saturating_sub(n);
+                        if start / s == slot / s {
                             return Some(start);
                         }
                     }
@@ -223,7 +232,36 @@ impl Dir {
                 }
             }
         }
-        (self.end.saturating_add(n) <= self.capacity()).then_some(self.end)
+        let mut start = self.end;
+        let up = |at: usize, to: usize| at.div_ceil(to).saturating_mul(to);
+        if (n <= s && (start % s).saturating_add(n) > s) || (n > s && start % s != 0) {
+            start = up(start, s);
+        }
+        if n <= c && (start % c).saturating_add(n) > c {
+            start = up(start, c);
+        }
+        (start.saturating_add(n) <= self.capacity()).then_some(start)
+    }
+
+    /// Records a set placed at `first` (`count` slots) under `key`.
+    pub fn add_item(&mut self, key: Vec<u16>, first: usize, count: usize) {
+        self.by_first.insert(first, key.clone());
+        self.items.insert(key, Item { first, count });
+        self.end = self.end.max(first.saturating_add(count));
+    }
+
+    /// Forgets the set whose first slot is `first`.
+    pub fn remove_item(&mut self, first: usize) {
+        if let Some(key) = self.by_first.remove(&first)
+            && self.items.get(&key).is_some_and(|i| i.first == first)
+        {
+            self.items.remove(&key);
+        }
+    }
+
+    /// The set whose first slot is `first`.
+    pub fn item_at(&self, first: usize) -> Option<Item> {
+        self.by_first.get(&first).and_then(|k| self.items.get(k)).copied()
     }
 
     /// Adds clusters to the folder (zeroed on the medium by the caller).
@@ -293,9 +331,9 @@ mod tests {
         assert_eq!(dir.end, 9);
         assert!(dir.holes);
         // The hole of three slots takes a set of three; a larger one goes to the tail.
-        assert_eq!(dir.find_room(3, 16), Some(3));
-        assert_eq!(dir.find_room(4, 16), Some(9));
-        assert_eq!(dir.find_room(8, 16), None);
+        assert_eq!(dir.find_room(3, 16, 16), Some(3));
+        assert_eq!(dir.find_room(4, 16, 16), Some(9));
+        assert_eq!(dir.find_room(8, 16, 16), None);
         assert_eq!(dir.slot_offset(2), Some(4096 + 64));
         assert_eq!(dir.slot_at(4096 + 64), Some(2));
         assert_eq!(dir.slot_at(4096 + 65), None);
@@ -313,8 +351,8 @@ mod tests {
             bytes[s * SLOT] = 0x41;
         }
         let dir = Dir::new(vec![2], bytes, vec![(0, 16 * SLOT as u64)], true, &up);
-        assert_eq!(dir.find_room(2, 4), Some(2));
+        assert_eq!(dir.find_room(2, 4, 16), Some(2));
         // Three slots do not fit in one sector of the hole: the tail.
-        assert_eq!(dir.find_room(3, 4), Some(8));
+        assert_eq!(dir.find_room(3, 4, 16), Some(8));
     }
 }

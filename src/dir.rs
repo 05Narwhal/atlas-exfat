@@ -21,6 +21,8 @@ pub const SLOT: usize = 32;
 
 /// Entry type: allocation bitmap.
 pub const TYPE_BITMAP: u8 = 0x81;
+/// Entry type: up-case table.
+pub const TYPE_UPCASE: u8 = 0x82;
 /// Entry type: volume label.
 pub const TYPE_LABEL: u8 = 0x83;
 /// Entry type: file (the primary of a set).
@@ -390,6 +392,18 @@ pub fn find_bitmap(data: &[u8]) -> Option<(u32, u64)> {
         match slot.first().copied().unwrap_or(0) {
             0 => return None,
             TYPE_BITMAP => return Some((le32(slot, 20), le64(slot, 24))),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The up-case table entry in `data`: checksum, first cluster and length.
+pub fn find_upcase(data: &[u8]) -> Option<(u32, u32, u64)> {
+    for slot in data.as_chunks::<SLOT>().0 {
+        match slot.first().copied().unwrap_or(0) {
+            0 => return None,
+            TYPE_UPCASE => return Some((le32(slot, 4), le32(slot, 20), le64(slot, 24))),
             _ => {}
         }
     }
