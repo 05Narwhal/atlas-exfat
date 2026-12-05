@@ -690,3 +690,90 @@ fn volumes_the_writer_does_not_understand_are_refused_before_a_write() {
     let short = image[..image.len() / 2].to_vec();
     assert!(mount_writable(Arc::new(MemTarget::new(short)), WriteOptions::default()).is_err());
 }
+
+/// Puts a set for `name` (no clusters) into the root of `image` at `slot`, as another writer might have: the way
+/// Windows' own volumes do, it can run across a sector boundary.
+fn inject(image: &mut [u8], slot: usize, name: &str) {
+    use super::entries::{ATTR_ARCHIVE, FLAG_ALLOC, Fields, Stamp, build_set};
+    use super::upcase::{Upcase, small_table};
+    let g = crate::boot::parse(&image[..512]).unwrap();
+    let root = usize::try_from(g.cluster_offset(g.root_cluster).unwrap()).unwrap();
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let t = Stamp { packed: 0x5d82_a822, tenths: 0, offset: 0x84 };
+    let f = Fields { attr: ATTR_ARCHIVE, created: t, modified: t, accessed: t, flags: FLAG_ALLOC, first: 0, len: 0 };
+    let hash = Upcase::parse(&small_table()).unwrap().hash(&units);
+    let set = build_set(&units, hash, &f);
+    // Free slots before it are deleted entries (0x05), not the end marker (0x00), so the folder reads on to it.
+    for i in 0..slot {
+        if image[root + i * 32] == 0 {
+            image[root + i * 32] = 0x05;
+        }
+    }
+    image[root + slot * 32..root + slot * 32 + set.len()].copy_from_slice(&set);
+}
+
+#[test]
+fn a_set_that_runs_across_a_sector_is_changed_in_one_write_or_not_at_all() {
+    // Slot 14 with two name entries: the primary and stream share the sector, the names run into the next one.
+    let name = "a name of twenty-ish.x";
+    let mut base = blank(4096, 2000);
+    inject(&mut base, 14, name);
+    let op = Op { name: "edit", setup: vec![], steps: vec![], heavy: false };
+    let _ = &op;
+    let (t, fs) = open(base.clone());
+    fs.writer().unwrap().close().unwrap();
+    let image = t.snapshot();
+    assert!(report_of(&image).is_clean(), "{:?}", report_of(&image));
+    for mode in MODES {
+        let report = run_crash_cuts(
+            mode,
+            &mut || image.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let fs = mount_writable(device, WriteOptions::new(0))?;
+                let node = fs.lookup(fs.root(), name)?.unwrap();
+                let w = fs.writer().unwrap();
+                w.set_attributes(node, FileAttributes(FileAttributes::HIDDEN))?;
+                w.set_times(node, &SetTimes { modified: Some(Timestamp::from_unix(MARK_TIME, 0)), ..SetTimes::default() })?;
+                let data = Data { len: 9000, seed: 4 };
+                w.overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())?;
+                w.close()
+            },
+            &mut |_, image| {
+                let report = report_of(image);
+                if !report.is_crash_safe() {
+                    return Err(format!("damage: {:?}", report.problems));
+                }
+                let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).map_err(|e| e.to_string())?;
+                let node = fs.lookup(fs.root(), name).map_err(|e| e.to_string())?.ok_or("the file is gone")?;
+                let got = read(&fs, node);
+                if !got.is_empty() && got != (Data { len: 9000, seed: 4 }).bytes() {
+                    return Err("neither the old contents nor the new".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(report.is_clean(), "{mode:?}: {report}");
+    }
+    // Slot 15: the primary is the last slot of its sector. Times and attributes are one write; a change of length is
+    // refused before anything is written.
+    let mut odd = blank(4096, 2000);
+    inject(&mut odd, 15, name);
+    let (t, fs) = open(odd);
+    let node = fs.lookup(fs.root(), name).unwrap().unwrap();
+    let w = fs.writer().unwrap();
+    w.set_attributes(node, FileAttributes(FileAttributes::HIDDEN)).unwrap();
+    let before = t.snapshot();
+    let data = Data { len: 9000, seed: 4 };
+    let err = w
+        .overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())
+        .unwrap_err();
+    assert!(matches!(err, atlas_fs_core::error::Error::Unsupported(..)), "{err:?}");
+    assert!(t.snapshot() == before, "a refused overwrite wrote nothing, not even a cluster");
+    w.close().unwrap();
+    let image = t.snapshot();
+    assert!(report_of(&image).is_clean(), "{:?}", report_of(&image));
+    let fs = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+    let node = fs.lookup(fs.root(), name).unwrap().unwrap();
+    assert!(read(&fs, node).is_empty(), "the refused overwrite left the file as it was");
+}

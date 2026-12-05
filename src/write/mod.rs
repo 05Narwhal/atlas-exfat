@@ -781,6 +781,15 @@ impl ExFatWrite {
     /// Rewrites the set at `first` after `f` changed its bytes, with the
     /// checksum made right. Everything but what `f` touches (vendor entries
     /// included) is kept.
+    ///
+    /// Only the slots that changed are written, and only when they lie in
+    /// one sector, so that one write makes the whole change or none of it (a
+    /// set with a wrong checksum is deleted by a checker). `f` changes the
+    /// primary entry (attributes, times) and the stream entry (length, first
+    /// cluster), which are neighbours: they share a sector unless the primary
+    /// is the last slot of one. Another writer's set may run across sectors
+    /// in its name entries, which an edit does not touch. When the changed
+    /// slots do span two sectors the edit is refused and nothing is written.
     fn edit_set(
         &self,
         st: &mut State,
@@ -788,6 +797,7 @@ impl ExFatWrite {
         first: usize,
         f: &mut dyn FnMut(&mut Vec<u8>),
     ) -> Result<()> {
+        let sector_slots = self.sector_slots().max(1);
         let dir = st.dirs.get_mut(&key).ok_or(Error::NotFound {
             node: u64::from(key),
         })?;
@@ -795,17 +805,39 @@ impl ExFatWrite {
             .item_at(first)
             .map(|i| i.count)
             .ok_or(Error::NotFound { node: 0 })?;
-        let mut set = dir
+        let old = dir
             .slots(first, count)
             .ok_or(Error::NotFound { node: 0 })?
             .to_vec();
+        let mut set = old.clone();
         f(&mut set);
         let sum = set_checksum(&set);
         if let Some(dst) = set.get_mut(2..4) {
             dst.copy_from_slice(&sum.to_le_bytes());
         }
+        let changed: Vec<usize> = (0..count)
+            .filter(|&i| {
+                let r = i.saturating_mul(SLOT)..i.saturating_add(1).saturating_mul(SLOT);
+                old.get(r.clone()) != set.get(r)
+            })
+            .collect();
+        let (Some(&lo), Some(&hi)) = (changed.first(), changed.last()) else {
+            return Ok(());
+        };
+        let (lo, hi) = (first.saturating_add(lo), first.saturating_add(hi));
+        if lo.checked_div(sector_slots) != hi.checked_div(sector_slots) {
+            return Err(Error::unsupported(
+                "changing an entry whose records straddle a sector boundary (copy it to a new name instead)",
+            ));
+        }
         dir.put(first, &set);
-        self.write_set(dir, first, count, true)
+        for (disk, range) in dir.pieces(
+            lo.saturating_mul(SLOT),
+            hi.saturating_sub(lo).saturating_add(1).saturating_mul(SLOT),
+        ) {
+            self.write(disk, dir.bytes.get(range).unwrap_or(&[]))?;
+        }
+        Ok(())
     }
 
     /// Marks the set at `first` deleted: the in-use bits cleared, the primary
@@ -851,6 +883,15 @@ impl ExFatWrite {
                 free: 0,
                 what: "folder full",
             });
+        }
+        if let Some((_, pfirst)) = home
+            && pfirst.checked_rem(self.sector_slots().max(1)) == Some(self.sector_slots().max(1).saturating_sub(1))
+        {
+            // The folder's own entry has its stream slot in the next sector:
+            // its length could not change in one write.
+            return Err(Error::unsupported(
+                "growing a folder whose entry straddles a sector boundary (copy it to a new folder instead)",
+            ));
         }
         let next = last.saturating_add(1);
         let adjacent = contiguous && home.is_some() && st.bitmap.is_free_run(next, 1);
@@ -1248,6 +1289,14 @@ impl FileSystemWrite for ExFatWrite {
         let (key, slot, meta) = self.locate(st, node)?;
         if meta.is_dir() {
             return Err(Error::IsADirectory { node: node.0 });
+        }
+        // A new length and first cluster change the primary and the stream slots, which must be one sector write:
+        // refused here, before any data is written, when the primary is the last slot of its sector.
+        let per_sector = self.sector_slots().max(1);
+        if slot.checked_rem(per_sector) == per_sector.checked_sub(1) {
+            return Err(Error::unsupported(
+                "changing an entry whose records straddle a sector boundary (copy it to a new name instead)",
+            ));
         }
         let (old_runs, old_chained) = self.runs_of(&meta)?;
         let runs = self.alloc(st, len.div_ceil(self.cluster_size()))?;
