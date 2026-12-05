@@ -444,8 +444,8 @@ impl Walk<'_> {
                 }
                 if !names.insert(key) {
                     self.add(
-                        Damage,
-                        format!("{path}: the name is listed twice in its folder"),
+                        Leftover,
+                        format!("{path}: the name is listed twice in its folder (a cut-off overwrite of a set that straddles a sector leaves the old and the new)"),
                     );
                 }
             }

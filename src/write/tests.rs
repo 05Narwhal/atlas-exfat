@@ -714,10 +714,19 @@ fn inject(image: &mut [u8], slot: usize, name: &str) {
 
 #[test]
 fn a_set_that_runs_across_a_sector_is_changed_in_one_write_or_not_at_all() {
-    // Slot 14 with two name entries: the primary and stream share the sector, the names run into the next one.
+    straddle_case(14);
+}
+
+#[test]
+fn an_overwrite_of_a_set_with_its_primary_in_the_last_slot_of_a_sector_moves_the_set() {
+    straddle_case(15);
+}
+
+fn straddle_case(slot: usize) {
+    // Two name entries: at slot 14 the primary and stream share the sector and the names run into the next one; at slot 15 the primary is the last slot of its sector.
     let name = "a name of twenty-ish.x";
     let mut base = blank(4096, 2000);
-    inject(&mut base, 14, name);
+    inject(&mut base, slot, name);
     let op = Op { name: "edit", setup: vec![], steps: vec![], heavy: false };
     let _ = &op;
     let (t, fs) = open(base.clone());
@@ -738,8 +747,13 @@ fn a_set_that_runs_across_a_sector_is_changed_in_one_write_or_not_at_all() {
                 w.overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())?;
                 w.close()
             },
-            &mut |_, image| {
+            &mut |cut, image| {
                 let report = report_of(image);
+                if let Some(dir) = std::env::var_os("ATLAS_EXFAT_STRADDLE_DIR")
+                    && report.problems.iter().any(|p| p.message.contains("listed twice"))
+                {
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("straddle-{slot}-{mode:?}-{cut:?}.img")), image);
+                }
                 if !report.is_crash_safe() {
                     return Err(format!("damage: {:?}", report.problems));
                 }
@@ -755,25 +769,18 @@ fn a_set_that_runs_across_a_sector_is_changed_in_one_write_or_not_at_all() {
         .unwrap();
         assert!(report.is_clean(), "{mode:?}: {report}");
     }
-    // Slot 15: the primary is the last slot of its sector. Times and attributes are one write; a change of length is
-    // refused before anything is written.
-    let mut odd = blank(4096, 2000);
-    inject(&mut odd, 15, name);
-    let (t, fs) = open(odd);
+    // Without a cut: the overwrite lands whichever slot the primary is in, the image is clean, the file reads back
+    // and the folder lists it once.
+    let (t, fs) = open(base);
     let node = fs.lookup(fs.root(), name).unwrap().unwrap();
     let w = fs.writer().unwrap();
-    w.set_attributes(node, FileAttributes(FileAttributes::HIDDEN)).unwrap();
-    let before = t.snapshot();
     let data = Data { len: 9000, seed: 4 };
-    let err = w
-        .overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())
-        .unwrap_err();
-    assert!(matches!(err, atlas_fs_core::error::Error::Unsupported(..)), "{err:?}");
-    assert!(t.snapshot() == before, "a refused overwrite wrote nothing, not even a cluster");
+    w.overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone()).unwrap();
     w.close().unwrap();
     let image = t.snapshot();
     assert!(report_of(&image).is_clean(), "{:?}", report_of(&image));
     let fs = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+    assert_eq!(names(&fs, fs.root()).iter().filter(|n| n.as_str() == name).count(), 1);
     let node = fs.lookup(fs.root(), name).unwrap().unwrap();
-    assert!(read(&fs, node).is_empty(), "the refused overwrite left the file as it was");
+    assert!(read(&fs, node) == data.bytes(), "the new contents");
 }

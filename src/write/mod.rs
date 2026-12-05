@@ -840,6 +840,63 @@ impl ExFatWrite {
         Ok(())
     }
 
+    /// Where the folder `key` has its own set: its folder's key and the first slot of the set; `None` for the root.
+    fn home_of_key(&self, st: &mut State, key: u32) -> Result<Option<(u32, usize)>> {
+        if key == self.root_key() {
+            return Ok(None);
+        }
+        let parent = *st.parents.get(&key).ok_or(Error::NotFound {
+            node: u64::from(key),
+        })?;
+        self.load_dir(st, parent)?;
+        let pdir = st.dirs.get(&parent).ok_or(Error::NotFound {
+            node: u64::from(parent),
+        })?;
+        for item in pdir.items.values() {
+            if let Some(head) = pdir.slots(item.first, 2) {
+                let (p, s) = head.split_at(SLOT);
+                if Meta::parse(p, s).is_some_and(|m| m.is_dir() && m.first_cluster == key) {
+                    return Ok(Some((parent, item.first)));
+                }
+            }
+        }
+        Err(Error::NotFound {
+            node: u64::from(key),
+        })
+    }
+
+    /// Like [`Self::edit_set`] for a set that cannot be changed in one sector write: the changed set is written
+    /// as a new one in the same folder under the same name, then the old one is marked deleted. A cut between
+    /// the two leaves both (the same name twice, the old one still whole); the repair removes the later.
+    fn relocate_set(
+        &self,
+        st: &mut State,
+        key: u32,
+        first: usize,
+        f: &mut dyn FnMut(&mut Vec<u8>),
+    ) -> Result<()> {
+        let (mut set, units) = {
+            let dir = st.dirs.get(&key).ok_or(Error::NotFound {
+                node: u64::from(key),
+            })?;
+            let (units, count) = dir.set_name(first).ok_or(Error::NotFound { node: 0 })?;
+            let set = dir
+                .slots(first, count)
+                .ok_or(Error::NotFound { node: 0 })?
+                .to_vec();
+            (set, units)
+        };
+        f(&mut set);
+        let sum = set_checksum(&set);
+        if let Some(dst) = set.get_mut(2..4) {
+            dst.copy_from_slice(&sum.to_le_bytes());
+        }
+        let home = self.home_of_key(st, key)?;
+        let name_key = self.upcase.key(&units);
+        self.add_set(st, key, home, name_key, &set)?;
+        self.delete_set(st, key, first)
+    }
+
     /// Marks the set at `first` deleted: the in-use bits cleared, the primary
     /// first.
     fn delete_set(&self, st: &mut State, key: u32, first: usize) -> Result<()> {
@@ -1290,14 +1347,12 @@ impl FileSystemWrite for ExFatWrite {
         if meta.is_dir() {
             return Err(Error::IsADirectory { node: node.0 });
         }
-        // A new length and first cluster change the primary and the stream slots, which must be one sector write:
-        // refused here, before any data is written, when the primary is the last slot of its sector.
+        // A new length and first cluster change the primary and the stream slots, which must be one sector write.
+        // When the primary is the last slot of its sector (Windows does not align its sets: about 1 in 8 files) the
+        // set is written anew elsewhere in the folder and the old one deleted after, as a move does: the file then
+        // has a new node id.
         let per_sector = self.sector_slots().max(1);
-        if slot.checked_rem(per_sector) == per_sector.checked_sub(1) {
-            return Err(Error::unsupported(
-                "changing an entry whose records straddle a sector boundary (copy it to a new name instead)",
-            ));
-        }
+        let relocate = slot.checked_rem(per_sector) == per_sector.checked_sub(1);
         let (old_runs, old_chained) = self.runs_of(&meta)?;
         let runs = self.alloc(st, len.div_ceil(self.cluster_size()))?;
         let first = runs.first().map_or(0, |r| r.0);
@@ -1306,7 +1361,7 @@ impl FileSystemWrite for ExFatWrite {
         let modified = self.stamp(times.modified);
         let result = (|| {
             self.write_data(&runs, data, len, progress)?;
-            self.edit_set(st, key, slot, &mut |set: &mut Vec<u8>| {
+            let mut patch = |set: &mut Vec<u8>| {
                 if let Some(a) = set.get_mut(4..6) {
                     let attr = u16::from_le_bytes([
                         a.first().copied().unwrap_or(0),
@@ -1329,7 +1384,12 @@ impl FileSystemWrite for ExFatWrite {
                         d.copy_from_slice(&len.to_le_bytes());
                     }
                 }
-            })
+            };
+            if relocate {
+                self.relocate_set(st, key, slot, &mut patch)
+            } else {
+                self.edit_set(st, key, slot, &mut patch)
+            }
         })();
         if let Err(e) = result {
             let _ = self.release(st, &runs, chained);
