@@ -942,7 +942,8 @@ impl ExFatWrite {
             });
         }
         if let Some((_, pfirst)) = home
-            && pfirst.checked_rem(self.sector_slots().max(1)) == Some(self.sector_slots().max(1).saturating_sub(1))
+            && pfirst.checked_rem(self.sector_slots().max(1))
+                == Some(self.sector_slots().max(1).saturating_sub(1))
         {
             // The folder's own entry has its stream slot in the next sector:
             // its length could not change in one write.
@@ -956,11 +957,14 @@ impl ExFatWrite {
             self.mark(st, &[(next, 1)], true)?;
             next
         } else {
-            self.alloc(st, 1)?.first().map(|r| r.0).ok_or(Error::NoSpace {
-                needed: self.cluster_size(),
-                free: 0,
-                what: "volume full",
-            })?
+            self.alloc(st, 1)?
+                .first()
+                .map(|r| r.0)
+                .ok_or(Error::NoSpace {
+                    needed: self.cluster_size(),
+                    free: 0,
+                    what: "volume full",
+                })?
         };
         let disk = self.offset_of(new)?;
         self.write(disk, &vec![0u8; self.cluster_bytes()])?;
@@ -1266,10 +1270,7 @@ impl FileSystemWrite for ExFatWrite {
                 return Err(e);
             }
         };
-        let node = self.node_of(
-            st.dirs.get(&pkey).ok_or(Error::NotFound { node: 0 })?,
-            slot,
-        )?;
+        let node = self.node_of(st.dirs.get(&pkey).ok_or(Error::NotFound { node: 0 })?, slot)?;
         st.owners.insert(cluster, cluster);
         st.parents.insert(cluster, pkey);
         st.shapes.insert(
@@ -1325,10 +1326,7 @@ impl FileSystemWrite for ExFatWrite {
                 return Err(e);
             }
         };
-        let node = self.node_of(
-            st.dirs.get(&pkey).ok_or(Error::NotFound { node: 0 })?,
-            slot,
-        )?;
+        let node = self.node_of(st.dirs.get(&pkey).ok_or(Error::NotFound { node: 0 })?, slot)?;
         self.trim(st);
         Ok(node)
     }

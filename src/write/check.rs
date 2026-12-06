@@ -15,17 +15,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use atlas_fs_core::error::Result;
 use atlas_fat::chain::Chain;
+use atlas_fs_core::error::Result;
 use atlas_fs_core::fs::{CheckReport, ProblemKind};
 use atlas_fs_core::io::block::BlockSource;
 
 use super::entries::{UNITS_PER_NAME, set_checksum};
 use super::upcase::{Upcase, table_checksum};
 use crate::boot::{self, FLAG_MEDIA_FAILURE, FLAG_VOLUME_DIRTY, Geometry};
-use crate::dir::{
-    Meta, SLOT, TYPE_FILE, TYPE_NAME, TYPE_STREAM, find_bitmap, find_upcase,
-};
+use crate::dir::{Meta, SLOT, TYPE_FILE, TYPE_NAME, TYPE_STREAM, find_bitmap, find_upcase};
 use crate::table::{ExTable, Next, follow};
 
 use ProblemKind::{Damage, Leftover};
@@ -96,9 +94,7 @@ impl Walk<'_> {
 
     fn is_used(&self, c: u32) -> bool {
         let i = usize::try_from(c / 64).unwrap_or(usize::MAX);
-        self.used
-            .get(i)
-            .is_some_and(|w| w >> (c % 64) & 1 == 1)
+        self.used.get(i).is_some_and(|w| w >> (c % 64) & 1 == 1)
     }
 
     /// Marks a cluster as owned; false when something owned it already.
@@ -222,7 +218,10 @@ impl Walk<'_> {
         }
         let last = u64::from(self.geo.last_cluster());
         if first < 2 || u64::from(first) > last {
-            self.add(Damage, format!("{what}: first cluster {first} is outside the heap"));
+            self.add(
+                Damage,
+                format!("{what}: first cluster {first} is outside the heap"),
+            );
             return;
         }
         let mut cur = first;
@@ -260,7 +259,10 @@ impl Walk<'_> {
                     }
                 }
                 Ok(Next::End) => {
-                    self.add(Damage, format!("{what}: the chain ends before the size does"));
+                    self.add(
+                        Damage,
+                        format!("{what}: the chain ends before the size does"),
+                    );
                     return;
                 }
                 _ => {
@@ -316,7 +318,10 @@ impl Walk<'_> {
                 bitmap_bytes.clear();
             }
         } else {
-            self.add(Damage, "the root folder has no allocation bitmap".to_owned());
+            self.add(
+                Damage,
+                "the root folder has no allocation bitmap".to_owned(),
+            );
         }
         if let Some((sum, first, len)) = upcase_entry {
             let clusters = len.div_ceil(cs);
@@ -357,7 +362,12 @@ impl Walk<'_> {
 
     /// Reads the sets of one folder.
     fn folder(&mut self, f: &Folder, bytes: &[u8], queue: &mut Vec<Folder>) {
-        let slots: Vec<&[u8]> = bytes.as_chunks::<SLOT>().0.iter().map(|s| s.as_slice()).collect();
+        let slots: Vec<&[u8]> = bytes
+            .as_chunks::<SLOT>()
+            .0
+            .iter()
+            .map(|s| s.as_slice())
+            .collect();
         let mut names: HashSet<Vec<u16>> = HashSet::new();
         let mut i = 0usize;
         while let Some(&slot) = slots.get(i) {
@@ -379,7 +389,10 @@ impl Walk<'_> {
             }
             let count = usize::from(slot.get(1).copied().unwrap_or(0));
             let Some(set_slots) = slots.get(i..i.saturating_add(count).saturating_add(1)) else {
-                self.add(Damage, format!("{}: a set at slot {i} runs past the folder", f.path));
+                self.add(
+                    Damage,
+                    format!("{}: a set at slot {i} runs past the folder", f.path),
+                );
                 break;
             };
             let set: Vec<u8> = set_slots.iter().flat_map(|s| s.iter().copied()).collect();
@@ -387,12 +400,21 @@ impl Walk<'_> {
             i = i.saturating_add(count).saturating_add(1);
             self.report.checked = self.report.checked.saturating_add(1);
             if !(2..=18).contains(&count) {
-                self.add(Damage, format!("{}: a set at slot {at} has {count} secondary entries", f.path));
+                self.add(
+                    Damage,
+                    format!(
+                        "{}: a set at slot {at} has {count} secondary entries",
+                        f.path
+                    ),
+                );
                 continue;
             }
             let stream = set.get(SLOT..2 * SLOT).unwrap_or(&[]);
             let Some(meta) = Meta::parse(set.get(..SLOT).unwrap_or(&[]), stream) else {
-                self.add(Damage, format!("{}: the set at slot {at} has no stream entry", f.path));
+                self.add(
+                    Damage,
+                    format!("{}: the set at slot {at} has no stream entry", f.path),
+                );
                 continue;
             };
             let name_len = usize::from(stream.get(3).copied().unwrap_or(0));
@@ -450,7 +472,10 @@ impl Walk<'_> {
                 }
             }
             if meta.valid_len > meta.data_len {
-                self.add(Damage, format!("{path}: the valid length passes the data length"));
+                self.add(
+                    Damage,
+                    format!("{path}: the valid length passes the data length"),
+                );
             }
             let cs = u64::from(self.geo.cluster_size);
             if meta.first_cluster >= 2 {
@@ -459,7 +484,9 @@ impl Walk<'_> {
                     Some(prev) if *prev == sig => {
                         self.add(
                             Leftover,
-                            format!("{path}: the same item is listed under two names (a cut-off rename)"),
+                            format!(
+                                "{path}: the same item is listed under two names (a cut-off rename)"
+                            ),
                         );
                         continue;
                     }
@@ -471,10 +498,19 @@ impl Walk<'_> {
             }
             if meta.is_dir() {
                 if meta.data_len == 0 || !meta.data_len.is_multiple_of(cs) {
-                    self.add(Damage, format!("{path}: the folder's length is not whole clusters"));
+                    self.add(
+                        Damage,
+                        format!("{path}: the folder's length is not whole clusters"),
+                    );
                     continue;
                 }
-                self.claim_chain(&path, meta.first_cluster, meta.contiguous(), meta.data_len.checked_div(cs).unwrap_or(0), true);
+                self.claim_chain(
+                    &path,
+                    meta.first_cluster,
+                    meta.contiguous(),
+                    meta.data_len.checked_div(cs).unwrap_or(0),
+                    true,
+                );
                 queue.push(Folder {
                     first: meta.first_cluster,
                     contiguous: meta.contiguous(),
@@ -512,9 +548,7 @@ impl Walk<'_> {
         let mut first_unmarked = 0u32;
         for c in 2..total.saturating_add(2) {
             let i = usize::try_from(c.saturating_sub(2)).unwrap_or(usize::MAX);
-            let marked = bits
-                .get(i / 8)
-                .is_some_and(|b| b >> (i % 8) & 1 == 1);
+            let marked = bits.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1);
             let owned = self.is_used(c);
             if marked && !owned {
                 lost = lost.saturating_add(1);
@@ -552,7 +586,9 @@ impl Walk<'_> {
         let mut first_stale = 0u32;
         let mut buf = vec![0u8; PIECE];
         while at < total {
-            let take = total.saturating_sub(at).min(u64::try_from(PIECE / 4).unwrap_or(0));
+            let take = total
+                .saturating_sub(at)
+                .min(u64::try_from(PIECE / 4).unwrap_or(0));
             let n = usize::try_from(take.saturating_mul(4)).unwrap_or(0);
             let Some(dst) = buf.get_mut(..n) else { break };
             self.source.read_at(
@@ -560,7 +596,8 @@ impl Walk<'_> {
                 dst,
             )?;
             for (k, w) in dst.as_chunks::<4>().0.iter().enumerate() {
-                let c = u32::try_from(at.saturating_add(u64::try_from(k).unwrap_or(0))).unwrap_or(0);
+                let c =
+                    u32::try_from(at.saturating_add(u64::try_from(k).unwrap_or(0))).unwrap_or(0);
                 if c >= 2 && u32::from_le_bytes(*w) != 0 && !self.is_used(c) {
                     stale = stale.saturating_add(1);
                     if first_stale == 0 {

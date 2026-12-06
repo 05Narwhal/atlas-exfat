@@ -56,19 +56,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub fn stamp_of(ts: Timestamp, offset_secs: i32) -> Stamp {
     let quarters = (offset_secs / 900).clamp(-64, 63);
     let offset = 0x80 | ((quarters as i8 as u8) & 0x7F);
-    let local = ts
-        .unix_seconds()
-        .saturating_add(i64::from(quarters) * 900);
+    let local = ts.unix_seconds().saturating_add(i64::from(quarters) * 900);
     let (days, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
     let (y, m, d) = civil_from_days(days);
     let (date, time, tenths): (u32, u32, u8) = if y < 1980 {
         ((1 << 5) | 1, 0, 0)
     } else if y > 2107 {
-        (
-            (127 << 9) | (12 << 5) | 31,
-            (23 << 11) | (59 << 5) | 29,
-            0,
-        )
+        ((127 << 9) | (12 << 5) | 31, (23 << 11) | (59 << 5) | 29, 0)
     } else {
         let (h, mi, s) = (secs / 3600, (secs / 60) % 60, secs % 60);
         (
@@ -131,7 +125,11 @@ pub fn build_set(name: &[u16], hash: u16, f: &Fields) -> Vec<u8> {
             dst.copy_from_slice(bytes);
         }
     };
-    put(&mut set, 0, &[TYPE_FILE, u8::try_from(n.saturating_sub(1)).unwrap_or(0)]);
+    put(
+        &mut set,
+        0,
+        &[TYPE_FILE, u8::try_from(n.saturating_sub(1)).unwrap_or(0)],
+    );
     put(&mut set, 4, &f.attr.to_le_bytes());
     put(&mut set, 8, &f.created.packed.to_le_bytes());
     put(&mut set, 12, &f.modified.packed.to_le_bytes());
@@ -146,7 +144,12 @@ pub fn build_set(name: &[u16], hash: u16, f: &Fields) -> Vec<u8> {
     put(
         &mut set,
         s,
-        &[TYPE_STREAM, f.flags, 0, u8::try_from(name.len()).unwrap_or(0)],
+        &[
+            TYPE_STREAM,
+            f.flags,
+            0,
+            u8::try_from(name.len()).unwrap_or(0),
+        ],
     );
     put(&mut set, s.saturating_add(4), &hash.to_le_bytes());
     put(&mut set, s.saturating_add(8), &f.len.to_le_bytes());
@@ -209,6 +212,14 @@ mod tests {
         assert_eq!(low.packed >> 16, (1 << 5) | 1);
         let high = stamp_of(Timestamp::from_unix_nanos(i64::MAX / 2), 0);
         assert_eq!(high.packed >> 25, 127);
-        assert_eq!(stamp_of(Timestamp::from_unix_nanos(86_400_000_000_000 * 20_000), -3600 * 5).offset & 0x80, 0x80);
+        assert_eq!(
+            stamp_of(
+                Timestamp::from_unix_nanos(86_400_000_000_000 * 20_000),
+                -3600 * 5
+            )
+            .offset
+                & 0x80,
+            0x80
+        );
     }
 }

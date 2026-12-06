@@ -92,11 +92,11 @@ pub mod dir;
 #[doc(hidden)]
 pub mod fuzz_seeds;
 pub mod table;
-pub mod write;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 #[allow(dead_code, missing_docs)]
 pub mod test_volume;
+pub mod write;
 
 /// Bytes of a primary slot and the slot after it.
 const PAIR: usize = 2 * SLOT;

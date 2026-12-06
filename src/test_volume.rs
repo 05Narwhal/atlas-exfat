@@ -627,9 +627,17 @@ pub fn blank(cluster_bytes: u32, clusters: u32) -> Vec<u8> {
     };
     put_fat(&mut image, 0, 0xFFFF_FFF8);
     put_fat(&mut image, 1, END);
-    for (first, n) in [(bitmap_c, bm_clusters), (upcase_c, up_clusters), (root_c, 1)] {
+    for (first, n) in [
+        (bitmap_c, bm_clusters),
+        (upcase_c, up_clusters),
+        (root_c, 1),
+    ] {
         for i in 0..n {
-            put_fat(&mut image, first + i, if i + 1 == n { END } else { first + i + 1 });
+            put_fat(
+                &mut image,
+                first + i,
+                if i + 1 == n { END } else { first + i + 1 },
+            );
         }
     }
     for c in (bitmap_c..root_c + 1).chain(std::iter::empty()) {

@@ -45,10 +45,7 @@ pub struct Dir {
 }
 
 fn type_at(bytes: &[u8], slot: usize) -> u8 {
-    bytes
-        .get(slot.saturating_mul(SLOT))
-        .copied()
-        .unwrap_or(0)
+    bytes.get(slot.saturating_mul(SLOT)).copied().unwrap_or(0)
 }
 
 impl Dir {
@@ -82,7 +79,8 @@ impl Dir {
     /// The bytes of `count` slots from `slot`.
     pub fn slots(&self, slot: usize, count: usize) -> Option<&[u8]> {
         let at = slot.checked_mul(SLOT)?;
-        self.bytes.get(at..at.checked_add(count.checked_mul(SLOT)?)?)
+        self.bytes
+            .get(at..at.checked_add(count.checked_mul(SLOT)?)?)
     }
 
     /// The name units of the set starting at `first`, when it is well formed.
@@ -263,17 +261,26 @@ impl Dir {
 
     /// The set whose first slot is `first`.
     pub fn item_at(&self, first: usize) -> Option<Item> {
-        self.by_first.get(&first).and_then(|k| self.items.get(k)).copied()
+        self.by_first
+            .get(&first)
+            .and_then(|k| self.items.get(k))
+            .copied()
     }
 
     /// Adds clusters to the folder (zeroed on the medium by the caller).
     pub fn extend(&mut self, new: &[(u32, u64)], cluster_size: u64) {
         for &(c, disk) in new {
             self.clusters.push(c);
-            self.bytes
-                .resize(self.bytes.len().saturating_add(usize::try_from(cluster_size).unwrap_or(0)), 0);
+            self.bytes.resize(
+                self.bytes
+                    .len()
+                    .saturating_add(usize::try_from(cluster_size).unwrap_or(0)),
+                0,
+            );
             match self.runs.last_mut() {
-                Some((d, l)) if d.checked_add(*l) == Some(disk) => *l = l.saturating_add(cluster_size),
+                Some((d, l)) if d.checked_add(*l) == Some(disk) => {
+                    *l = l.saturating_add(cluster_size)
+                }
                 _ => self.runs.push((disk, cluster_size)),
             }
         }
@@ -324,7 +331,10 @@ mod tests {
         }
         let dir = Dir::new(vec![2], bytes, vec![(4096, 16 * SLOT as u64)], true, &up);
         assert_eq!(dir.items.len(), 2);
-        assert!(dir.items.contains_key(&up.key(&"ABC".encode_utf16().collect::<Vec<_>>())));
+        assert!(
+            dir.items
+                .contains_key(&up.key(&"ABC".encode_utf16().collect::<Vec<_>>()))
+        );
         assert_eq!(dir.end, 9);
         assert!(dir.holes);
         // The hole of three slots takes a set of three; a larger one goes to the tail.

@@ -51,7 +51,10 @@ fn report_of(image: &[u8]) -> atlas_fs_core::fs::CheckReport {
 }
 
 fn create(fs: &dyn FileSystem, parent: NodeId, name: &str, len: u64, seed: u8) -> NodeId {
-    let data = Data { len, seed: u64::from(seed) };
+    let data = Data {
+        len,
+        seed: u64::from(seed),
+    };
     fs.writer()
         .unwrap()
         .create_file(
@@ -74,47 +77,91 @@ fn every_operation_reads_back_and_survives_a_remount() {
         let folder = w
             .create_dir(root, "New Folder", &NewTimes::default())
             .unwrap();
-        let data = Data { len: 5000, seed: 9u64 };
+        let data = Data {
+            len: 5000,
+            seed: 9u64,
+        };
         let f = create(&fs, folder, "a long file name.txt", 5000, 9);
         assert_eq!(read(&fs, f), data.bytes(), "{cs}");
         let tiny = create(&fs, root, "tiny.bin", 3, 1);
         let empty = create(&fs, root, "empty", 0, 0);
         // An empty file says "allocation possible" and nothing else.
         assert!(report_of(&target.snapshot()).is_crash_safe());
-        assert!(report_of(&target.snapshot()).problems.iter().all(|p| !p.message.contains("no FAT chain")));
+        assert!(
+            report_of(&target.snapshot())
+                .problems
+                .iter()
+                .all(|p| !p.message.contains("no FAT chain"))
+        );
         assert!(read(&fs, empty).is_empty());
         assert_eq!(names(&fs, root), ["New Folder", "empty", "tiny.bin"]);
         // A name that differs by case only is the same name.
         let err = w
-            .create_file(root, "TINY.BIN", &mut Data { len: 1, seed: 1 }.reader(), 1, &NewTimes::default(), &mut GO.clone())
+            .create_file(
+                root,
+                "TINY.BIN",
+                &mut Data { len: 1, seed: 1 }.reader(),
+                1,
+                &NewTimes::default(),
+                &mut GO.clone(),
+            )
             .unwrap_err();
-        assert!(matches!(err, atlas_fs_core::error::Error::AlreadyExists { .. }), "{err:?}");
+        assert!(
+            matches!(err, atlas_fs_core::error::Error::AlreadyExists { .. }),
+            "{err:?}"
+        );
         w.check_name(root, "Ünïcode ✓.txt").unwrap();
         assert!(w.check_name(root, "bad:name").is_err());
         // Overwrite grows and shrinks.
-        let big = Data { len: 20_000, seed: 3 };
-        w.overwrite(tiny, &mut big.reader(), big.len, &NewTimes::default(), &mut GO.clone())
-            .unwrap();
+        let big = Data {
+            len: 20_000,
+            seed: 3,
+        };
+        w.overwrite(
+            tiny,
+            &mut big.reader(),
+            big.len,
+            &NewTimes::default(),
+            &mut GO.clone(),
+        )
+        .unwrap();
         assert_eq!(read(&fs, tiny), big.bytes(), "{cs}");
         let small = Data { len: 10, seed: 4 };
-        w.overwrite(tiny, &mut small.reader(), small.len, &NewTimes::default(), &mut GO.clone())
-            .unwrap();
+        w.overwrite(
+            tiny,
+            &mut small.reader(),
+            small.len,
+            &NewTimes::default(),
+            &mut GO.clone(),
+        )
+        .unwrap();
         assert_eq!(read(&fs, tiny), small.bytes());
         // Renames: in place (same slot count), longer (new set), case only, a move.
         w.rename(tiny, root, "TINY.bin").unwrap();
         assert_eq!(names(&fs, root), ["New Folder", "TINY.bin", "empty"]);
-        w.rename(tiny, root, "a name that is longer than the first one by far.bin")
-            .unwrap();
+        w.rename(
+            tiny,
+            root,
+            "a name that is longer than the first one by far.bin",
+        )
+        .unwrap();
         let moved = fs
             .lookup(root, "a name that is longer than the first one by far.bin")
             .unwrap()
             .unwrap();
         w.rename(moved, folder, "moved.bin").unwrap();
-        assert_eq!(read(&fs, fs.lookup(folder, "moved.bin").unwrap().unwrap()), small.bytes());
+        assert_eq!(
+            read(&fs, fs.lookup(folder, "moved.bin").unwrap().unwrap()),
+            small.bytes()
+        );
         assert_eq!(names(&fs, root), ["New Folder", "empty"]);
         // Remove: a non-empty folder is refused, files and an empty folder go.
-        assert!(matches!(w.remove(folder), Err(atlas_fs_core::error::Error::NotEmpty)));
-        w.remove(fs.lookup(folder, "moved.bin").unwrap().unwrap()).unwrap();
+        assert!(matches!(
+            w.remove(folder),
+            Err(atlas_fs_core::error::Error::NotEmpty)
+        ));
+        w.remove(fs.lookup(folder, "moved.bin").unwrap().unwrap())
+            .unwrap();
         w.remove(f).unwrap();
         w.remove(folder).unwrap();
         w.remove(empty).unwrap();
@@ -140,14 +187,27 @@ fn attributes_and_times_are_kept() {
     let (target, fs) = open(blank(4096, 2000));
     let w = fs.writer().unwrap();
     let f = create(&fs, fs.root(), "a.txt", 100, 1);
-    w.set_attributes(f, FileAttributes(FileAttributes::HIDDEN | FileAttributes::READ_ONLY))
-        .unwrap();
+    w.set_attributes(
+        f,
+        FileAttributes(FileAttributes::HIDDEN | FileAttributes::READ_ONLY),
+    )
+    .unwrap();
     let t = Timestamp::from_unix_nanos(1_700_000_000_123_000_000);
-    w.set_times(f, &SetTimes { modified: Some(t), created: Some(t), ..SetTimes::default() })
-        .unwrap();
+    w.set_times(
+        f,
+        &SetTimes {
+            modified: Some(t),
+            created: Some(t),
+            ..SetTimes::default()
+        },
+    )
+    .unwrap();
     let m = fs.metadata(f).unwrap();
     assert!(m.flags.contains(atlas_fs_core::fs::EntryFlags::HIDDEN));
-    assert_eq!(m.modified.unwrap().unix_nanos() / 10_000_000, 1_700_000_000_123_000_000 / 10_000_000);
+    assert_eq!(
+        m.modified.unwrap().unix_nanos() / 10_000_000,
+        1_700_000_000_123_000_000 / 10_000_000
+    );
     assert_eq!(m.kind, NodeKind::File);
     w.close().unwrap();
     assert!(report_of(&target.snapshot()).is_clean());
@@ -158,9 +218,20 @@ fn a_volume_left_dirty_is_refused() {
     let (target, fs) = open(blank(4096, 2000));
     drop(fs);
     // The mount set VolumeDirty and nothing cleared it.
-    let err = mount_writable(target.clone(), WriteOptions::default()).err().unwrap();
-    assert!(matches!(err, atlas_fs_core::error::Error::ReadOnly { .. }), "{err:?}");
-    assert!(!report_of(&target.snapshot()).is_crash_safe() || report_of(&target.snapshot()).problems.iter().all(|p| p.kind == atlas_fs_core::fs::ProblemKind::Leftover));
+    let err = mount_writable(target.clone(), WriteOptions::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, atlas_fs_core::error::Error::ReadOnly { .. }),
+        "{err:?}"
+    );
+    assert!(
+        !report_of(&target.snapshot()).is_crash_safe()
+            || report_of(&target.snapshot())
+                .problems
+                .iter()
+                .all(|p| p.kind == atlas_fs_core::fs::ProblemKind::Leftover)
+    );
 }
 
 #[test]
@@ -175,7 +246,13 @@ fn a_folder_grows_in_place_and_as_a_chain() {
             create(&fs, root, "blocker", 1, 1);
         }
         for i in 0..300u32 {
-            create(&fs, dir, &format!("file number {i:05}.txt"), 16, (i % 251) as u8);
+            create(
+                &fs,
+                dir,
+                &format!("file number {i:05}.txt"),
+                16,
+                (i % 251) as u8,
+            );
         }
         let listed = names(&fs, dir);
         assert_eq!(listed.len(), 300, "{blocked}");
@@ -192,7 +269,8 @@ fn a_folder_grows_in_place_and_as_a_chain() {
         // Remove them all, then the folder: the space is back.
         let w = again.writer().unwrap();
         for name in names(&again, dir) {
-            w.remove(again.lookup(dir, &name).unwrap().unwrap()).unwrap();
+            w.remove(again.lookup(dir, &name).unwrap().unwrap())
+                .unwrap();
         }
         w.remove(dir).unwrap();
     }
@@ -234,7 +312,8 @@ fn judge(op: &Op, image: &[u8]) -> Result<(), String> {
     if !report.is_crash_safe() {
         return Err(format!("damage: {:?}", report.problems));
     }
-    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).map_err(|e| format!("mount: {e}"))?;
+    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+        .map_err(|e| format!("mount: {e}"))?;
     let (before, after) = (op.before(), op.after());
     let mut wanted = vec![before.clone(), after.clone()];
     if op.steps.iter().any(|s| matches!(s, Step::Rename(..))) {
@@ -281,7 +360,10 @@ fn cuts(blank: &[u8], op: &Op, mode: CutMode) -> CrashCuts {
 fn the_standard_operations_survive_a_cut_anywhere() {
     for (cs, clusters) in [(4096u32, 4000u32), (32768, 1200)] {
         let blank = blank(cs, clusters);
-        for op in ops::standard(cluster_size(&blank)).into_iter().filter(|o| !o.heavy) {
+        for op in ops::standard(cluster_size(&blank))
+            .into_iter()
+            .filter(|o| !o.heavy)
+        {
             for mode in MODES {
                 let report = cuts(&blank, &op, mode);
                 assert!(report.is_clean(), "{cs} {} {mode:?}: {report}", op.name);
@@ -388,7 +470,9 @@ fn try_mark(fs: &dyn FileSystem, path: &str) -> atlas_fs_core::error::Result<()>
     let writer = fs.writer().unwrap();
     writer.set_attributes(
         node,
-        FileAttributes(FileAttributes::READ_ONLY | FileAttributes::HIDDEN | FileAttributes::ARCHIVE),
+        FileAttributes(
+            FileAttributes::READ_ONLY | FileAttributes::HIDDEN | FileAttributes::ARCHIVE,
+        ),
     )?;
     writer.set_times(
         node,
@@ -403,7 +487,10 @@ fn try_mark(fs: &dyn FileSystem, path: &str) -> atlas_fs_core::error::Result<()>
 fn attributes_and_times_survive_cuts_and_read_back() {
     let op = Op {
         name: "marks",
-        setup: vec![Step::Create("marked.txt".into(), Data { len: 700, seed: 3 })],
+        setup: vec![Step::Create(
+            "marked.txt".into(),
+            Data { len: 700, seed: 3 },
+        )],
         steps: vec![],
         heavy: false,
     };
@@ -422,7 +509,8 @@ fn attributes_and_times_survive_cuts_and_read_back() {
                 if !report.is_crash_safe() {
                     return Err(format!("damage: {:?}", report.problems));
                 }
-                let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).map_err(|e| e.to_string())?;
+                let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+                    .map_err(|e| e.to_string())?;
                 let node = ops::find(&fs, "marked.txt").map_err(|e| e.to_string())?;
                 if read(&fs, node) != (Data { len: 700, seed: 3 }).bytes() {
                     return Err("the contents changed".into());
@@ -437,7 +525,9 @@ fn attributes_and_times_survive_cuts_and_read_back() {
     try_mark(&fs, "marked.txt").unwrap();
     fs.writer().unwrap().close().unwrap();
     let again = crate::mount(Arc::new(MemSource::new(target.snapshot()))).unwrap();
-    let md = again.metadata(ops::find(&again, "marked.txt").unwrap()).unwrap();
+    let md = again
+        .metadata(ops::find(&again, "marked.txt").unwrap())
+        .unwrap();
     // The zone is stored beside the time: the reader gives UTC.
     assert_eq!(md.modified.map(|t| t.unix_seconds()), Some(MARK_TIME));
 }
@@ -465,10 +555,16 @@ fn outside_op(under: &str, big: u64) -> Op {
         Step::Folder(p("many")),
     ]);
     for i in 0..6 {
-        steps.push(Step::Create(p(&format!("long file name {i}.txt")), d(10 + i, 20 + i)));
+        steps.push(Step::Create(
+            p(&format!("long file name {i}.txt")),
+            d(10 + i, 20 + i),
+        ));
     }
     for i in 0..300 {
-        steps.push(Step::Create(p(&format!("many/file {i:05}")), d(16, 100 + i)));
+        steps.push(Step::Create(
+            p(&format!("many/file {i:05}")),
+            d(16, 100 + i),
+        ));
     }
     steps.extend([
         Step::Rename(
@@ -521,7 +617,10 @@ fn outside_images() {
         op.run(&fs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         try_mark(&fs, &format!("{under}lower.txt")).unwrap();
         let report = fs.writer().unwrap().check().unwrap();
-        assert!(report.is_clean() || report.is_crash_safe(), "{name}: {report:?}");
+        assert!(
+            report.is_clean() || report.is_crash_safe(),
+            "{name}: {report:?}"
+        );
         fs.writer().unwrap().close().unwrap();
         drop(fs);
         let report = report_of(&volume_bytes(&path));
@@ -548,7 +647,9 @@ fn volume_bytes(path: &std::path::Path) -> Vec<u8> {
 #[test]
 #[ignore = "writes images for the outside checkers"]
 fn outside_cuts() {
-    let dir = std::path::PathBuf::from(std::env::var("ATLAS_EXFAT_OUTSIDE_DIR").expect("ATLAS_EXFAT_OUTSIDE_DIR"));
+    let dir = std::path::PathBuf::from(
+        std::env::var("ATLAS_EXFAT_OUTSIDE_DIR").expect("ATLAS_EXFAT_OUTSIDE_DIR"),
+    );
     let blanks: Vec<_> = std::fs::read_dir(dir.join("cuts"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -593,7 +694,8 @@ fn outside_cuts() {
                             .collect();
                         if seen.insert(leftovers.join(";")) {
                             let name = format!("{kind}-{}-{mode:?}-{cut}", op.name);
-                            ops::dump(&dir.join("cuts"), &name, "exfat", image, &kept, &[]).map_err(|e| e.to_string())?;
+                            ops::dump(&dir.join("cuts"), &name, "exfat", image, &kept, &[])
+                                .map_err(|e| e.to_string())?;
                         }
                         Ok(())
                     },
@@ -622,7 +724,12 @@ fn heavy_operations_survive_a_cut_anywhere() {
                 let at = std::time::Instant::now();
                 let report = cuts(&blank, &op, mode);
                 let took = at.elapsed();
-                writeln!(std::io::stdout(), "{cs} {} {mode:?}: {report} in {took:?}", op.name).unwrap();
+                writeln!(
+                    std::io::stdout(),
+                    "{cs} {} {mode:?}: {report} in {took:?}",
+                    op.name
+                )
+                .unwrap();
                 assert!(report.is_clean(), "{cs} {} {mode:?}: {report}", op.name);
             }
         }
@@ -639,7 +746,9 @@ fn time_the_heavy_writes() {
     for op in ops::standard(4096).into_iter().filter(|o| o.heavy) {
         let work = format!("{path}.work");
         std::fs::copy(&path, &work).unwrap();
-        let target = Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&work)).unwrap());
+        let target = Arc::new(
+            atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&work)).unwrap(),
+        );
         let fs = mount_writable(target, WriteOptions::default()).unwrap();
         let at = std::time::Instant::now();
         op.run(&fs).unwrap();
@@ -659,9 +768,19 @@ fn names_that_fold_together_are_one_name() {
     let err = fs
         .writer()
         .unwrap()
-        .create_file(root, "\u{fc}BER.TXT", &mut Data { len: 1, seed: 1 }.reader(), 1, &NewTimes::default(), &mut GO.clone())
+        .create_file(
+            root,
+            "\u{fc}BER.TXT",
+            &mut Data { len: 1, seed: 1 }.reader(),
+            1,
+            &NewTimes::default(),
+            &mut GO.clone(),
+        )
         .unwrap_err();
-    assert!(matches!(err, atlas_fs_core::error::Error::AlreadyExists { .. }), "{err:?}");
+    assert!(
+        matches!(err, atlas_fs_core::error::Error::AlreadyExists { .. }),
+        "{err:?}"
+    );
     // The reader finds it by either spelling.
     assert!(fs.lookup(root, "\u{fc}ber.txt").unwrap().is_some());
     // A different letter is a different name.
@@ -677,8 +796,13 @@ fn volumes_the_writer_does_not_understand_are_refused_before_a_write() {
     let up = usize::try_from(g.cluster_offset(3).unwrap()).unwrap();
     bad[up + 40] ^= 0x55;
     let target = Arc::new(MemTarget::new(bad.clone()));
-    let err = mount_writable(target.clone(), WriteOptions::default()).err().unwrap();
-    assert!(matches!(err, atlas_fs_core::error::Error::ReadOnly { .. }), "{err:?}");
+    let err = mount_writable(target.clone(), WriteOptions::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, atlas_fs_core::error::Error::ReadOnly { .. }),
+        "{err:?}"
+    );
     assert_eq!(target.snapshot(), bad, "a refused volume is not touched");
     // TexFAT: two FATs.
     let mut tex = image.clone();
@@ -699,8 +823,20 @@ fn inject(image: &mut [u8], slot: usize, name: &str) {
     let g = crate::boot::parse(&image[..512]).unwrap();
     let root = usize::try_from(g.cluster_offset(g.root_cluster).unwrap()).unwrap();
     let units: Vec<u16> = name.encode_utf16().collect();
-    let t = Stamp { packed: 0x5d82_a822, tenths: 0, offset: 0x84 };
-    let f = Fields { attr: ATTR_ARCHIVE, created: t, modified: t, accessed: t, flags: FLAG_ALLOC, first: 0, len: 0 };
+    let t = Stamp {
+        packed: 0x5d82_a822,
+        tenths: 0,
+        offset: 0x84,
+    };
+    let f = Fields {
+        attr: ATTR_ARCHIVE,
+        created: t,
+        modified: t,
+        accessed: t,
+        flags: FLAG_ALLOC,
+        first: 0,
+        len: 0,
+    };
     let hash = Upcase::parse(&small_table()).unwrap().hash(&units);
     let set = build_set(&units, hash, &f);
     // Free slots before it are deleted entries (0x05), not the end marker (0x00), so the folder reads on to it.
@@ -727,7 +863,12 @@ fn straddle_case(slot: usize) {
     let name = "a name of twenty-ish.x";
     let mut base = blank(4096, 2000);
     inject(&mut base, slot, name);
-    let op = Op { name: "edit", setup: vec![], steps: vec![], heavy: false };
+    let op = Op {
+        name: "edit",
+        setup: vec![],
+        steps: vec![],
+        heavy: false,
+    };
     let _ = &op;
     let (t, fs) = open(base.clone());
     fs.writer().unwrap().close().unwrap();
@@ -742,23 +883,46 @@ fn straddle_case(slot: usize) {
                 let node = fs.lookup(fs.root(), name)?.unwrap();
                 let w = fs.writer().unwrap();
                 w.set_attributes(node, FileAttributes(FileAttributes::HIDDEN))?;
-                w.set_times(node, &SetTimes { modified: Some(Timestamp::from_unix(MARK_TIME, 0)), ..SetTimes::default() })?;
+                w.set_times(
+                    node,
+                    &SetTimes {
+                        modified: Some(Timestamp::from_unix(MARK_TIME, 0)),
+                        ..SetTimes::default()
+                    },
+                )?;
                 let data = Data { len: 9000, seed: 4 };
-                w.overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())?;
+                w.overwrite(
+                    node,
+                    &mut data.reader(),
+                    data.len,
+                    &NewTimes::default(),
+                    &mut GO.clone(),
+                )?;
                 w.close()
             },
             &mut |cut, image| {
                 let report = report_of(image);
                 if let Some(dir) = std::env::var_os("ATLAS_EXFAT_STRADDLE_DIR")
-                    && report.problems.iter().any(|p| p.message.contains("listed twice"))
+                    && report
+                        .problems
+                        .iter()
+                        .any(|p| p.message.contains("listed twice"))
                 {
-                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("straddle-{slot}-{mode:?}-{cut:?}.img")), image);
+                    let _ = std::fs::write(
+                        std::path::Path::new(&dir)
+                            .join(format!("straddle-{slot}-{mode:?}-{cut:?}.img")),
+                        image,
+                    );
                 }
                 if !report.is_crash_safe() {
                     return Err(format!("damage: {:?}", report.problems));
                 }
-                let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).map_err(|e| e.to_string())?;
-                let node = fs.lookup(fs.root(), name).map_err(|e| e.to_string())?.ok_or("the file is gone")?;
+                let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+                    .map_err(|e| e.to_string())?;
+                let node = fs
+                    .lookup(fs.root(), name)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("the file is gone")?;
                 let got = read(&fs, node);
                 if !got.is_empty() && got != (Data { len: 9000, seed: 4 }).bytes() {
                     return Err("neither the old contents nor the new".into());
@@ -775,12 +939,25 @@ fn straddle_case(slot: usize) {
     let node = fs.lookup(fs.root(), name).unwrap().unwrap();
     let w = fs.writer().unwrap();
     let data = Data { len: 9000, seed: 4 };
-    w.overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone()).unwrap();
+    w.overwrite(
+        node,
+        &mut data.reader(),
+        data.len,
+        &NewTimes::default(),
+        &mut GO.clone(),
+    )
+    .unwrap();
     w.close().unwrap();
     let image = t.snapshot();
     assert!(report_of(&image).is_clean(), "{:?}", report_of(&image));
     let fs = crate::mount(Arc::new(MemSource::new(image))).unwrap();
-    assert_eq!(names(&fs, fs.root()).iter().filter(|n| n.as_str() == name).count(), 1);
+    assert_eq!(
+        names(&fs, fs.root())
+            .iter()
+            .filter(|n| n.as_str() == name)
+            .count(),
+        1
+    );
     let node = fs.lookup(fs.root(), name).unwrap().unwrap();
     assert!(read(&fs, node) == data.bytes(), "the new contents");
 }
@@ -796,7 +973,11 @@ fn outside_overwrites() {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "vhd")
-            || !path.file_name().unwrap().to_string_lossy().starts_with("reloc-")
+            || !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("reloc-")
         {
             continue;
         }
@@ -806,10 +987,19 @@ fn outside_overwrites() {
         for (i, p) in paths.lines().filter(|l| !l.is_empty()).enumerate() {
             let node = ops::find(&fs, p).unwrap_or_else(|e| panic!("{p}: {e:?}"));
             let i = i as u64;
-            let data = Data { len: 300 + i * 1111 % 9000, seed: 500 + i };
+            let data = Data {
+                len: 300 + i * 1111 % 9000,
+                seed: 500 + i,
+            };
             fs.writer()
                 .unwrap()
-                .overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())
+                .overwrite(
+                    node,
+                    &mut data.reader(),
+                    data.len,
+                    &NewTimes::default(),
+                    &mut GO.clone(),
+                )
                 .unwrap_or_else(|e| panic!("{p}: {e:?}"));
             out.push_str(&format!("{p}\t{}\t{}\n", data.len, data.sha256()));
         }

@@ -46,7 +46,9 @@ mod tests {
         for ok in ["a", "hello world.txt", "Ünïcode ✓.txt", ".hidden", "a.b.c"] {
             assert!(validate(ok).is_ok(), "{ok}");
         }
-        for bad in ["", ".", "..", "a/b", "a:b", "a*", "tab\t", "end.", "end ", "q?"] {
+        for bad in [
+            "", ".", "..", "a/b", "a:b", "a*", "tab\t", "end.", "end ", "q?",
+        ] {
             assert!(validate(bad).is_err(), "{bad:?}");
         }
         assert!(validate(&"x".repeat(255)).is_ok());

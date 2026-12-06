@@ -216,7 +216,10 @@ impl Bitmap {
         let mut out = Vec::new();
         let (lo, hi) = (lo as u64, hi as u64);
         for p in &self.places {
-            let (a, b) = (p.from.max(lo), p.from.saturating_add(p.len).min(hi.saturating_add(1)));
+            let (a, b) = (
+                p.from.max(lo),
+                p.from.saturating_add(p.len).min(hi.saturating_add(1)),
+            );
             if a >= b {
                 continue;
             }
@@ -224,7 +227,10 @@ impl Bitmap {
                 .bits
                 .get(usize::try_from(a).unwrap_or(0)..usize::try_from(b).unwrap_or(0))
                 .unwrap_or(&[]);
-            out.push((p.disk.saturating_add(a.saturating_sub(p.from)), src.to_vec()));
+            out.push((
+                p.disk.saturating_add(a.saturating_sub(p.from)),
+                src.to_vec(),
+            ));
         }
         out
     }
@@ -286,8 +292,16 @@ mod tests {
     fn a_write_that_spans_bytes_reports_each_piece() {
         let mut b = bitmap(100);
         b.places = vec![
-            Place { from: 0, disk: 500, len: 4 },
-            Place { from: 4, disk: 9000, len: 4096 },
+            Place {
+                from: 0,
+                disk: 500,
+                len: 4,
+            },
+            Place {
+                from: 4,
+                disk: 9000,
+                len: 4096,
+            },
         ];
         let w = b.set(2 + 28, 12, true);
         assert_eq!(w.len(), 2);
