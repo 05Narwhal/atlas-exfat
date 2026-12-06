@@ -784,3 +784,40 @@ fn straddle_case(slot: usize) {
     let node = fs.lookup(fs.root(), name).unwrap().unwrap();
     assert!(read(&fs, node) == data.bytes(), "the new contents");
 }
+
+/// Overwrites every file of Windows' reference disks (the paths in `<name>.paths.txt` beside the copy, one per
+/// line) with new content of another length, so the sets Windows laid out across a sector boundary are changed in
+/// place or relocated, and writes `<name>.overwrites.tsv` (path, size, sha256) for `tools/y4/f3-reloc.py`.
+/// Run: `ATLAS_EXFAT_OUTSIDE_DIR=<dir with reloc-*.vhd> cargo test --lib outside_overwrites -- --ignored`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_overwrites() {
+    let dir = std::env::var("ATLAS_EXFAT_OUTSIDE_DIR").expect("ATLAS_EXFAT_OUTSIDE_DIR");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "vhd")
+            || !path.file_name().unwrap().to_string_lossy().starts_with("reloc-")
+        {
+            continue;
+        }
+        let paths = std::fs::read_to_string(path.with_extension("paths.txt")).unwrap();
+        let fs = mount_writable(volume_of(&path), WriteOptions::new(3600)).unwrap();
+        let mut out = String::new();
+        for (i, p) in paths.lines().filter(|l| !l.is_empty()).enumerate() {
+            let node = ops::find(&fs, p).unwrap_or_else(|e| panic!("{p}: {e:?}"));
+            let i = i as u64;
+            let data = Data { len: 300 + i * 1111 % 9000, seed: 500 + i };
+            fs.writer()
+                .unwrap()
+                .overwrite(node, &mut data.reader(), data.len, &NewTimes::default(), &mut GO.clone())
+                .unwrap_or_else(|e| panic!("{p}: {e:?}"));
+            out.push_str(&format!("{p}\t{}\t{}\n", data.len, data.sha256()));
+        }
+        let report = fs.writer().unwrap().check().unwrap();
+        assert!(report.is_clean() || report.is_crash_safe(), "{report:?}");
+        fs.writer().unwrap().close().unwrap();
+        drop(fs);
+        assert!(report_of(&volume_bytes(&path)).is_clean());
+        std::fs::write(path.with_extension("overwrites.tsv"), out).unwrap();
+    }
+}
