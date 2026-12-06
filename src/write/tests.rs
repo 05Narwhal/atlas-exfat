@@ -214,6 +214,18 @@ fn attributes_and_times_are_kept() {
 }
 
 #[test]
+fn the_write_check_passes_a_clean_volume_writes_nothing_and_refuses_a_dirty_one() {
+    use atlas_fs_core::io::block::BlockSource;
+    let clean = blank(4096, 2000);
+    let source: Arc<dyn BlockSource> = Arc::new(MemSource::new(clean.clone()));
+    super::write_check(source).expect("a clean volume can be written");
+    let (target, _fs) = open(clean);
+    let source: Arc<dyn BlockSource> = Arc::new(MemSource::new(target.snapshot()));
+    let error = super::write_check(source).expect_err("a volume left dirty is refused");
+    assert!(error.to_string().contains("not removed cleanly"), "{error}");
+}
+
+#[test]
 fn a_volume_left_dirty_is_refused() {
     let (target, fs) = open(blank(4096, 2000));
     drop(fs);

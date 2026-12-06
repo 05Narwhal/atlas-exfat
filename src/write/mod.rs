@@ -152,6 +152,49 @@ const _: () = {
 /// failure noted (a checker has to run first), TexFAT (two FATs), an up-case
 /// table whose checksum is wrong, and a medium shorter than the volume.
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFatWrite> {
+    let writer = open_checked(target, opts)?;
+    writer.set_dirty(true)?;
+    Ok(writer)
+}
+
+/// A view of a source that refuses every write, so that [`write_check`] cannot write.
+struct ReadOnlyView(Arc<dyn BlockSource>);
+
+impl BlockSource for ReadOnlyView {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn sector_size(&self) -> u32 {
+        self.0.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read_at(offset, buf)
+    }
+}
+
+impl BlockTarget for ReadOnlyView {
+    fn write_at(&self, _: u64, _: &[u8]) -> Result<()> {
+        Err(refuse("this view only reads"))
+    }
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Why the exFAT volume in `source` cannot be written, by reading only: the refusals of
+/// [`mount_writable`] (not removed cleanly or a medium failure, TexFAT, a damaged up-case table,
+/// a medium shorter than the volume), without the `VolumeDirty` mark it then writes. `Ok` when
+/// writing can be turned on.
+///
+/// # Errors
+///
+/// The reason the volume is refused, as [`mount_writable`] gives it.
+pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
+    open_checked(Arc::new(ReadOnlyView(source)), WriteOptions::default()).map(|_| ())
+}
+
+/// Everything [`mount_writable`] does before it marks the volume dirty.
+fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFatWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = crate::mount(Arc::clone(&source))?;
     let geo = reader.geometry().clone();
@@ -211,7 +254,6 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Resul
             closed: false,
         }),
     };
-    writer.set_dirty(true)?;
     Ok(writer)
 }
 
