@@ -50,6 +50,30 @@ fn report_of(image: &[u8]) -> atlas_fs_core::fs::CheckReport {
     super::check(Arc::new(MemSource::new(image.to_vec()))).expect("check")
 }
 
+#[test]
+fn a_write_after_a_close_marks_the_volume_dirty_again() {
+    let (target, fs) = open(blank(4096, 2000));
+    let w = fs.writer().unwrap();
+    w.create_dir(fs.root(), "first", &NewTimes::default())
+        .unwrap();
+    w.close().unwrap();
+    assert!(report_of(&target.snapshot()).is_clean(), "closed");
+    // The app closes a volume that has been quiet and goes on writing when asked.
+    w.create_dir(fs.root(), "second", &NewTimes::default())
+        .unwrap();
+    let open_again = report_of(&target.snapshot());
+    assert!(!open_again.is_clean(), "VolumeDirty is back");
+    assert!(open_again.is_crash_safe(), "{open_again:?}");
+    w.close().unwrap();
+    assert!(report_of(&target.snapshot()).is_clean(), "closed again");
+    let again = mount_writable(
+        Arc::new(MemTarget::new(target.snapshot())),
+        WriteOptions::default(),
+    )
+    .expect("a volume closed twice mounts");
+    assert_eq!(names(&again, again.root()), ["first", "second"]);
+}
+
 fn create(fs: &dyn FileSystem, parent: NodeId, name: &str, len: u64, seed: u8) -> NodeId {
     let data = Data {
         len,

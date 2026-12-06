@@ -363,6 +363,17 @@ impl ExFatWrite {
         Ok(())
     }
 
+    /// A write after [`FileSystemWrite::close`] (the app closes a volume that has been quiet for
+    /// a while and keeps writing on): `VolumeDirty` is set again before anything is written, as
+    /// at the mount.
+    fn reopen(&self, st: &mut State) -> Result<()> {
+        if st.closed {
+            self.set_dirty(true)?;
+            st.closed = false;
+        }
+        Ok(())
+    }
+
     // ---- folders ----
 
     /// The clusters of a chain that starts at `first`: `count` of them when
@@ -1272,6 +1283,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let pkey = self.dir_key(st, parent)?;
         self.load_dir(st, pkey)?;
@@ -1336,6 +1348,7 @@ impl FileSystemWrite for ExFatWrite {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<NodeId> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let pkey = self.dir_key(st, parent)?;
         self.load_dir(st, pkey)?;
@@ -1382,6 +1395,7 @@ impl FileSystemWrite for ExFatWrite {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, meta) = self.locate(st, node)?;
         if meta.is_dir() {
@@ -1442,6 +1456,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, meta) = self.locate(st, node)?;
         let nkey = self.dir_key(st, new_parent)?;
@@ -1536,6 +1551,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn remove(&self, node: NodeId) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         if node.0 == self.reader.root().0 {
             return Err(Error::InvalidName {
@@ -1585,6 +1601,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, _) = self.locate(st, node)?;
         let off = self.opts.utc_offset_secs;
@@ -1600,6 +1617,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, meta) = self.locate(st, node)?;
         let mut attr = meta.attr & ATTR_DIRECTORY;
