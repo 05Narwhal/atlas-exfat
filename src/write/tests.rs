@@ -449,6 +449,103 @@ fn renames_that_move_sets_survive_a_cut_anywhere() {
     }
 }
 
+/// A volume as BitLocker To Go leaves one inside (measured, Windows 11): a run of clusters marked used in
+/// the bitmap that no directory entry owns. Made here by writing a file and deleting only its entry set.
+/// Returns the image and the byte range of the clusters.
+fn volume_with_a_reserved_run() -> (Vec<u8>, std::ops::Range<u64>) {
+    let (target, fs) = open(blank(4096, 2000));
+    let w = fs.writer().unwrap();
+    create(&fs, fs.root(), "keeper", 100, 1);
+    create(&fs, fs.root(), "reserved", 20_000, 2);
+    w.close().unwrap();
+    let mut image = target.snapshot();
+    let boot = crate::boot::parse(&image[..512]).unwrap();
+    let root = usize::try_from(boot.heap_offset).unwrap()
+        + usize::try_from(boot.root_cluster - 2).unwrap()
+            * usize::try_from(boot.cluster_size).unwrap();
+    let mut range = None;
+    let mut at = root;
+    while image[at] != 0 {
+        if image[at] == 0x85 {
+            let secondary = usize::from(image[at + 1]);
+            let stream = at + 32;
+            let first = u32::from_le_bytes(image[stream + 20..stream + 24].try_into().unwrap());
+            let len = u64::from_le_bytes(image[stream + 24..stream + 32].try_into().unwrap());
+            // The name entries come after the stream entry: the name is UTF-16.
+            let name: Vec<u16> = (2..=secondary)
+                .flat_map(|i| {
+                    (0..15).map(move |k| {
+                        let o = at + 32 * i + 2 + 2 * k;
+                        (o, k)
+                    })
+                })
+                .map(|(o, _)| u16::from_le_bytes([image[o], image[o + 1]]))
+                .collect();
+            if String::from_utf16_lossy(&name).starts_with("reserved") {
+                let start = boot.heap_offset + u64::from(first - 2) * u64::from(boot.cluster_size);
+                let end = start + len.next_multiple_of(u64::from(boot.cluster_size));
+                range = Some(start..end);
+                for i in 0..=secondary {
+                    image[at + 32 * i] &= 0x7F;
+                }
+            }
+            at += 32 * (secondary + 1);
+        } else {
+            at += 32;
+        }
+    }
+    (image, range.expect("the file's entry set"))
+}
+
+#[test]
+fn clusters_that_bitlocker_keeps_are_not_lost_not_handed_out_and_a_free_run_is_refused() {
+    let (image, range) = volume_with_a_reserved_run();
+    // Without the ranges the volume has clusters nobody owns.
+    assert!(!report_of(&image).is_clean());
+    // With them it is clean.
+    let with = super::check::run(
+        Arc::new(MemSource::new(image.clone())),
+        false,
+        std::slice::from_ref(&range),
+    )
+    .unwrap();
+    assert!(with.is_clean(), "{with:?}");
+    // Mounted with them, a lot of writes never land in the range.
+    let target = Arc::new(MemTarget::new(image.clone()));
+    let opts = WriteOptions::new(0).under_bitlocker(vec![range.clone()]);
+    let fs = mount_writable(target.clone(), opts).unwrap();
+    for i in 0..40 {
+        create(&fs, fs.root(), &format!("new {i}"), 9_000, i as u8);
+    }
+    assert!(fs.writer().unwrap().check().unwrap().is_clean());
+    fs.writer().unwrap().close().unwrap();
+    let after = target.snapshot();
+    assert!(
+        after[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
+            == image[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()],
+        "a write reached BitLocker's clusters"
+    );
+    // A range whose clusters are free is refused: writing could overwrite what BitLocker keeps.
+    let free = range.end + 8192..range.end + 12_288;
+    let error = mount_writable(
+        Arc::new(MemTarget::new(image.clone())),
+        WriteOptions::new(0).under_bitlocker(vec![free]),
+    )
+    .err()
+    .expect("refused");
+    assert!(error.to_string().contains("BitLocker"), "{error}");
+    // So is one in the boot region or past the heap.
+    for bad in [0..4096, (1 << 40)..(1 << 40) + 4096] {
+        assert!(
+            mount_writable(
+                Arc::new(MemTarget::new(image.clone())),
+                WriteOptions::new(0).under_bitlocker(vec![bad]),
+            )
+            .is_err()
+        );
+    }
+}
+
 #[test]
 fn the_check_names_damage_and_leftovers() {
     let (target, fs) = open(blank(4096, 2000));

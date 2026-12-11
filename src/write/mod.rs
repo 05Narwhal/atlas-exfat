@@ -38,7 +38,7 @@ mod tests;
 mod upcase;
 
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use check::check;
@@ -81,17 +81,34 @@ const ROOT_SCAN: u64 = 64 * 1024;
 const EOC: u32 = 0xFFFF_FFFF;
 
 /// How the volume is mounted for writing.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     /// Seconds to add to UTC for the local time exFAT stores (the offset is
     /// stored beside it).
     pub utc_offset_secs: i32,
+    /// Byte ranges of the volume that something else keeps: BitLocker To Go's three metadata
+    /// blocks and the stored copy of its first sectors, when the volume is the one inside
+    /// BitLocker. Windows marks each as used in the bitmap with a FAT chain and no file entry
+    /// (measured, Windows 11), so the allocator never hands them out; mounting refuses a volume
+    /// where one is free, and [`check`](FileSystemWrite::check) does not call them lost.
+    pub reserved: Vec<Range<u64>>,
 }
 
 impl WriteOptions {
     /// Options for a volume in the time zone `utc_offset_secs` east of UTC.
     pub fn new(utc_offset_secs: i32) -> Self {
-        Self { utc_offset_secs }
+        Self {
+            utc_offset_secs,
+            reserved: Vec::new(),
+        }
+    }
+
+    /// The same options for a volume inside BitLocker, whose `reserved` ranges (of the decrypted
+    /// volume) must be marked used in the file system.
+    #[must_use]
+    pub fn under_bitlocker(mut self, reserved: Vec<Range<u64>>) -> Self {
+        self.reserved = reserved;
+        self
     }
 }
 
@@ -193,6 +210,43 @@ pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
     open_checked(Arc::new(ReadOnlyView(source)), WriteOptions::default()).map(|_| ())
 }
 
+/// The clusters of the heap that the byte `range` touches. A range that touches the boot region, the
+/// FAT or runs past the heap is refused: the writer cannot keep a write out of it.
+fn reserved_clusters(geo: &Geometry, range: &Range<u64>) -> Result<Vec<u32>> {
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+    let heap_end = u64::from(geo.cluster_count)
+        .checked_mul(u64::from(geo.cluster_size))
+        .and_then(|n| n.checked_add(geo.heap_offset))
+        .ok_or_else(|| refuse("the volume's heap does not fit"))?;
+    if range.start < geo.heap_offset || range.end > heap_end {
+        return Err(refuse(
+            "BitLocker's reserved space is outside the file system's cluster heap",
+        ));
+    }
+    let size = u64::from(geo.cluster_size).max(1);
+    let first = range
+        .start
+        .saturating_sub(geo.heap_offset)
+        .checked_div(size)
+        .unwrap_or(0);
+    let last = range
+        .end
+        .saturating_sub(1)
+        .saturating_sub(geo.heap_offset)
+        .checked_div(size)
+        .unwrap_or(0);
+    (first..=last)
+        .map(|n| {
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| refuse("BitLocker's reserved space is outside the cluster heap"))
+        })
+        .collect()
+}
+
 /// Everything [`mount_writable`] does before it marks the volume dirty.
 fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFatWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
@@ -235,6 +289,19 @@ fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFa
     })?;
     let upcase = load_upcase(&geo, &table, &source, sum, up_first, up_len)?;
     let bitmap = Bitmap::load(&source, &geo, &table, bm_first, bm_len)?;
+    for range in &opts.reserved {
+        reserved_clusters(&geo, range)?
+            .into_iter()
+            .try_for_each(|c| {
+                if bitmap.is_free_run(c, 1) {
+                    Err(refuse(
+                        "BitLocker's reserved space is not marked used in the file system, so writing could overwrite it",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })?;
+    }
     let used = bitmap.used();
     let writer = ExFatWrite {
         reader,
@@ -1642,7 +1709,7 @@ impl FileSystemWrite for ExFatWrite {
         // Held so that no write moves the volume under the check.
         let st = self.lock();
         let source: Arc<dyn BlockSource> = self.target.clone();
-        check::run(source, !st.closed)
+        check::run(source, !st.closed, &self.opts.reserved)
     }
 
     fn close(&self) -> Result<()> {
