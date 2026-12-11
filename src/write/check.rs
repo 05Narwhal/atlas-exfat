@@ -13,7 +13,6 @@
 //! [`ProblemKind::Damage`].
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 
 use atlas_fat::chain::Chain;
@@ -37,16 +36,12 @@ const MAX_DIR: u64 = crate::MAX_DIR_BYTES;
 /// Checks the exFAT volume in `source`. Never writes. Fails only when the
 /// volume cannot be read at all (its boot sector, its FAT, a device error).
 pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
-    run(source, false, &[])
+    run(source, false)
 }
 
 /// As [`check`]. `mounted` says the volume is mounted writable by the caller:
 /// `VolumeDirty` is expected then.
-pub(super) fn run(
-    source: Arc<dyn BlockSource>,
-    mounted: bool,
-    reserved: &[Range<u64>],
-) -> Result<CheckReport> {
+pub(super) fn run(source: Arc<dyn BlockSource>, mounted: bool) -> Result<CheckReport> {
     let mut sector = [0u8; boot::BOOT_LEN];
     let have = usize::try_from(source.len()).map_or(sector.len(), |l| l.min(sector.len()));
     if let Some(dst) = sector.get_mut(..have) {
@@ -67,7 +62,6 @@ pub(super) fn run(
         heads: HashMap::new(),
     };
     walk.boot(&sector, mounted)?;
-    walk.reserve(reserved);
     walk.tree()?;
     Ok(walk.report)
 }
@@ -113,33 +107,6 @@ impl Walk<'_> {
                 !was
             }
             None => false,
-        }
-    }
-
-    /// Marks the clusters of `reserved` (BitLocker's, byte ranges of the volume) as owned, so that
-    /// the bitmap and the FAT do not count them as lost, and a file that claims one is a cross-link.
-    fn reserve(&mut self, reserved: &[Range<u64>]) {
-        for range in reserved {
-            let size = u64::from(self.geo.cluster_size).max(1);
-            if range.is_empty() || range.start < self.geo.heap_offset {
-                continue;
-            }
-            let first = range
-                .start
-                .saturating_sub(self.geo.heap_offset)
-                .checked_div(size)
-                .unwrap_or(0);
-            let last = range
-                .end
-                .saturating_sub(1)
-                .saturating_sub(self.geo.heap_offset)
-                .checked_div(size)
-                .unwrap_or(0);
-            for n in first..=last.min(u64::from(self.geo.cluster_count).saturating_sub(1)) {
-                if let Some(c) = u32::try_from(n).ok().and_then(|n| n.checked_add(2)) {
-                    self.claim(c);
-                }
-            }
         }
     }
 

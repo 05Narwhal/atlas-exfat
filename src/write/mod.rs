@@ -88,9 +88,9 @@ pub struct WriteOptions {
     pub utc_offset_secs: i32,
     /// Byte ranges of the volume that something else keeps: BitLocker To Go's three metadata
     /// blocks and the stored copy of its first sectors, when the volume is the one inside
-    /// BitLocker. Windows marks each as used in the bitmap with a FAT chain and no file entry
-    /// (measured, Windows 11), so the allocator never hands them out; mounting refuses a volume
-    /// where one is free, and [`check`](FileSystemWrite::check) does not call them lost.
+    /// BitLocker. Windows keeps each as a file under `System Volume Information` (`FVE2.{...}`,
+    /// measured, Windows 11), so the allocator never hands them out; mounting refuses a volume
+    /// where one is free in the bitmap, which would let a write overwrite BitLocker's data.
     pub reserved: Vec<Range<u64>>,
 }
 
@@ -1709,7 +1709,7 @@ impl FileSystemWrite for ExFatWrite {
         // Held so that no write moves the volume under the check.
         let st = self.lock();
         let source: Arc<dyn BlockSource> = self.target.clone();
-        check::run(source, !st.closed, &self.opts.reserved)
+        check::run(source, !st.closed)
     }
 
     fn close(&self) -> Result<()> {

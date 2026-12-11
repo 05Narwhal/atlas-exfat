@@ -449,21 +449,20 @@ fn renames_that_move_sets_survive_a_cut_anywhere() {
     }
 }
 
-/// A volume as BitLocker To Go leaves one inside (measured, Windows 11): a run of clusters marked used in
-/// the bitmap that no directory entry owns. Made here by writing a file and deleting only its entry set.
-/// Returns the image and the byte range of the clusters.
+/// A volume as BitLocker To Go leaves one inside (measured, Windows 11): a run of clusters kept by a file
+/// (`System Volume Information\FVE2.{...}`). Made here by writing a file. Returns the image and the byte
+/// range of the file's clusters.
 fn volume_with_a_reserved_run() -> (Vec<u8>, std::ops::Range<u64>) {
     let (target, fs) = open(blank(4096, 2000));
     let w = fs.writer().unwrap();
     create(&fs, fs.root(), "keeper", 100, 1);
     create(&fs, fs.root(), "reserved", 20_000, 2);
     w.close().unwrap();
-    let mut image = target.snapshot();
+    let image = target.snapshot();
     let boot = crate::boot::parse(&image[..512]).unwrap();
     let root = usize::try_from(boot.heap_offset).unwrap()
         + usize::try_from(boot.root_cluster - 2).unwrap()
             * usize::try_from(boot.cluster_size).unwrap();
-    let mut range = None;
     let mut at = root;
     while image[at] != 0 {
         if image[at] == 0x85 {
@@ -471,46 +470,23 @@ fn volume_with_a_reserved_run() -> (Vec<u8>, std::ops::Range<u64>) {
             let stream = at + 32;
             let first = u32::from_le_bytes(image[stream + 20..stream + 24].try_into().unwrap());
             let len = u64::from_le_bytes(image[stream + 24..stream + 32].try_into().unwrap());
-            // The name entries come after the stream entry: the name is UTF-16.
-            let name: Vec<u16> = (2..=secondary)
-                .flat_map(|i| {
-                    (0..15).map(move |k| {
-                        let o = at + 32 * i + 2 + 2 * k;
-                        (o, k)
-                    })
-                })
-                .map(|(o, _)| u16::from_le_bytes([image[o], image[o + 1]]))
-                .collect();
-            if String::from_utf16_lossy(&name).starts_with("reserved") {
+            if len == 20_000 {
                 let start = boot.heap_offset + u64::from(first - 2) * u64::from(boot.cluster_size);
                 let end = start + len.next_multiple_of(u64::from(boot.cluster_size));
-                range = Some(start..end);
-                for i in 0..=secondary {
-                    image[at + 32 * i] &= 0x7F;
-                }
+                return (image, start..end);
             }
             at += 32 * (secondary + 1);
         } else {
             at += 32;
         }
     }
-    (image, range.expect("the file's entry set"))
+    panic!("the file's entry set");
 }
 
 #[test]
-fn clusters_that_bitlocker_keeps_are_not_lost_not_handed_out_and_a_free_run_is_refused() {
+fn clusters_that_bitlocker_keeps_are_never_handed_out_and_a_free_run_is_refused() {
     let (image, range) = volume_with_a_reserved_run();
-    // Without the ranges the volume has clusters nobody owns.
-    assert!(!report_of(&image).is_clean());
-    // With them it is clean.
-    let with = super::check::run(
-        Arc::new(MemSource::new(image.clone())),
-        false,
-        std::slice::from_ref(&range),
-    )
-    .unwrap();
-    assert!(with.is_clean(), "{with:?}");
-    // Mounted with them, a lot of writes never land in the range.
+    // Mounted with the range, a lot of writes never land in it and the check stays clean.
     let target = Arc::new(MemTarget::new(image.clone()));
     let opts = WriteOptions::new(0).under_bitlocker(vec![range.clone()]);
     let fs = mount_writable(target.clone(), opts).unwrap();
@@ -520,9 +496,11 @@ fn clusters_that_bitlocker_keeps_are_not_lost_not_handed_out_and_a_free_run_is_r
     assert!(fs.writer().unwrap().check().unwrap().is_clean());
     fs.writer().unwrap().close().unwrap();
     let after = target.snapshot();
+    let at = |r: &std::ops::Range<u64>| {
+        usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap()
+    };
     assert!(
-        after[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
-            == image[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()],
+        after[at(&range)] == image[at(&range)],
         "a write reached BitLocker's clusters"
     );
     // A range whose clusters are free is refused: writing could overwrite what BitLocker keeps.
