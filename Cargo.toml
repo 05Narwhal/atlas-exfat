@@ -1,6 +1,6 @@
 [package]
 name = "atlas-exfat"
-version = "26.0.3-a"
+version = "26.1.0-a"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -18,13 +18,13 @@ test-util = ["atlas-fat/test-util"]
 
 [dependencies]
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
-atlas-fat = { version = "26.0.3-a", path = "../atlas-fat" }
+atlas-fat = { version = "26.1.0-a", path = "../atlas-fat" }
 
 [dev-dependencies]
 # The release bar's test kit: crash cuts and the standard operations.
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
 # The FAT test volume builder (`pattern`) is shared by this crate's tests.
-atlas-fat = { version = "26.0.3-a", path = "../atlas-fat", features = ["test-util"] }
+atlas-fat = { version = "26.1.0-a", path = "../atlas-fat", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
