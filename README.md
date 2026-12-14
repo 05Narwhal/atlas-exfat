@@ -58,7 +58,7 @@ Builds on `atlas-fat` for the cluster-chain walker.
 
 ```toml
 [dependencies]
-atlas-exfat = "26.0.2-a"
+atlas-exfat = "26.1.0-a"
 ```
 
 Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, and a stage letter (`a` alpha, `b` beta, `s` stable). Cargo treats a stage suffix as a pre-release, so name the version exactly as above.
