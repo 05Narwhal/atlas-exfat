@@ -122,7 +122,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Overwrite | - | real images (`release:exFAT`) |
 | Check | - | real images (`release:exFAT`) |
 | Crash safety | - | real images (`release:exFAT`): a lost cluster is put right by chkdsk /f |
-| Verify after write | - | not supported: built in Y5 A2 |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: lost clusters, bitmap mismatch (lane M) |
 
 Names: up to 255 UTF-16 units, UTF-16, folded by the volume's up-case table; refused: control characters and the characters Windows refuses.
