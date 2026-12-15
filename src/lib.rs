@@ -1026,3 +1026,6 @@ mod tests {
         }
     }
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

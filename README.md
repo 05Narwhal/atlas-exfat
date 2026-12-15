@@ -102,3 +102,28 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:exfat -->
+**exFAT** (filesystem)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | real images (`release:exFAT`) | - |
+| Read data | real images (`release:exFAT`) | - |
+| Journal | n/a: TexFAT is not used | n/a |
+| ACLs | n/a | n/a |
+| Hard links | n/a | n/a |
+| Symbolic links | n/a | n/a |
+| Compression | n/a | n/a |
+| Create | - | real images (`release:exFAT`): fsck.exfat and Windows chkdsk |
+| Rename and move | - | real images (`release:exFAT`) |
+| Remove | - | real images (`release:exFAT`) |
+| Overwrite | - | real images (`release:exFAT`) |
+| Check | - | real images (`release:exFAT`) |
+| Crash safety | - | real images (`release:exFAT`): a lost cluster is put right by chkdsk /f |
+| Verify after write | - | not supported: built in Y5 A2 |
+| Repair inside a write | - | not supported: lost clusters, bitmap mismatch (lane M) |
+
+Names: up to 255 UTF-16 units, UTF-16, folded by the volume's up-case table; refused: control characters and the characters Windows refuses.
+<!-- /capabilities:exfat -->
