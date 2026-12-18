@@ -1711,7 +1711,7 @@ impl FileSystemWrite for ExFatWrite {
         // Held so that no write moves the volume under the check.
         let st = self.lock();
         let source: Arc<dyn BlockSource> = self.target.clone();
-        check::run(source, !st.closed)
+        Ok(check::inspect(source, !st.closed, &[])?.report)
     }
 
     fn close(&self) -> Result<()> {

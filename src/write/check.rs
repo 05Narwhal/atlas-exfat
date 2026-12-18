@@ -38,12 +38,44 @@ const MAX_DIR: u64 = crate::MAX_DIR_BYTES;
 /// Checks the exFAT volume in `source`. Never writes. Fails only when the
 /// volume cannot be read at all (its boot sector, its FAT, a device error).
 pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
-    run(source, false)
+    Ok(inspect(source, false, &[])?.report)
+}
+
+/// What a check found, with what a repair needs.
+pub(super) struct Inspection {
+    pub report: CheckReport,
+    /// One bit per cluster that something owns (or that is reserved).
+    used: Vec<u64>,
+    /// The walk may not have reached everything that is in use (a folder it
+    /// could not read in full, an entry of a kind it does not follow), so
+    /// "nothing owns it" is not to be acted on.
+    pub unsure: bool,
+    /// Damage other than clusters that are owned but free in the bitmap.
+    pub other_damage: bool,
+}
+
+impl Inspection {
+    /// True when something owns `cluster` or it is reserved.
+    pub fn is_used(&self, cluster: u32) -> bool {
+        bit_set(&self.used, cluster)
+    }
+}
+
+fn bit_set(bits: &[u64], c: u32) -> bool {
+    usize::try_from(c / 64)
+        .ok()
+        .and_then(|i| bits.get(i))
+        .is_some_and(|w| w >> (c % 64) & 1 == 1)
 }
 
 /// As [`check`]. `mounted` says the volume is mounted writable by the caller:
-/// `VolumeDirty` is expected then.
-pub(super) fn run(source: Arc<dyn BlockSource>, mounted: bool) -> Result<CheckReport> {
+/// `VolumeDirty` is expected then. `reserved` clusters are kept by something
+/// outside the file system (BitLocker To Go) and are never lost.
+pub(super) fn inspect(
+    source: Arc<dyn BlockSource>,
+    mounted: bool,
+    reserved: &[u32],
+) -> Result<Inspection> {
     let mut sector = [0u8; boot::BOOT_LEN];
     let have = usize::try_from(source.len()).map_or(sector.len(), |l| l.min(sector.len()));
     if let Some(dst) = sector.get_mut(..have) {
@@ -62,10 +94,19 @@ pub(super) fn run(source: Arc<dyn BlockSource>, mounted: bool) -> Result<CheckRe
         report: CheckReport::default(),
         upcase: None,
         heads: HashMap::new(),
+        reserved,
+        unsure: false,
+        other_damage: false,
+        system_entries: 0,
     };
     walk.boot(&sector, mounted)?;
     walk.tree()?;
-    Ok(walk.report)
+    Ok(Inspection {
+        report: walk.report,
+        used: walk.used,
+        unsure: walk.unsure,
+        other_damage: walk.other_damage,
+    })
 }
 
 struct Walk<'a> {
@@ -79,6 +120,12 @@ struct Walk<'a> {
     /// The first cluster of each item to what its set says, to tell one item
     /// listed twice (a cut-off rename) from two that share clusters.
     heads: HashMap<u32, (u64, u8, u16)>,
+    reserved: &'a [u32],
+    unsure: bool,
+    other_damage: bool,
+    /// Bitmap and up-case entries met: more than the root's two means a
+    /// cluster run the walk does not follow.
+    system_entries: u32,
 }
 
 /// A folder to read.
@@ -91,12 +138,14 @@ struct Folder {
 
 impl Walk<'_> {
     fn add(&mut self, kind: ProblemKind, message: String) {
+        if kind == Damage {
+            self.other_damage = true;
+        }
         self.report.add(kind, message);
     }
 
     fn is_used(&self, c: u32) -> bool {
-        let i = usize::try_from(c / 64).unwrap_or(usize::MAX);
-        self.used.get(i).is_some_and(|w| w >> (c % 64) & 1 == 1)
+        bit_set(&self.used, c)
     }
 
     /// Marks a cluster as owned; false when something owned it already.
@@ -206,9 +255,14 @@ impl Walk<'_> {
             );
         }
         let len = usize::try_from(chain.len().min(MAX_DIR)).unwrap_or(0);
+        // What the folder lists past what is read is not walked.
+        if f.len > MAX_DIR && f.first != self.geo.root_cluster {
+            self.unsure = true;
+        }
         let mut bytes = vec![0u8; len];
         if chain.read_at(0, &mut bytes).is_err() {
             bytes.clear();
+            self.unsure = true;
         }
         Ok(bytes)
     }
@@ -254,6 +308,9 @@ impl Walk<'_> {
                 Ok(Next::End) if !more => {}
                 Ok(Next::Data(_)) => {
                     if exact {
+                        // The tail is no one's, but a repair would have to cut it off the
+                        // FAT too: left for a checker.
+                        self.unsure = true;
                         self.add(
                             Leftover,
                             format!("{what}: the chain is longer than the size says"),
@@ -297,6 +354,10 @@ impl Walk<'_> {
                 break;
             }
             n = n.saturating_add(1);
+            if n.saturating_mul(u64::from(self.geo.cluster_size)) > MAX_DIR {
+                // Entries past what is read are not walked.
+                self.unsure = true;
+            }
             match self.table.next(cur) {
                 Ok(Next::Data(c)) if n <= u64::from(self.geo.cluster_count) => cur = c,
                 _ => break,
@@ -356,6 +417,10 @@ impl Walk<'_> {
                 self.folder_bytes(&f)?
             };
             self.folder(&f, &bytes, &mut queue);
+        }
+        // Kept by something outside the file system: never lost, whatever the walk found.
+        for &cluster in self.reserved {
+            self.claim(cluster);
         }
         self.bitmap(&bitmap_bytes);
         self.fat_leftovers()?;
