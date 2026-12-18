@@ -7,8 +7,9 @@
 //!
 //! The input is the start of the volume; what the boot sector declares past
 //! the end of the input reads as zeros (up to [`MAX_VOLUME`]). The volume is
-//! checked, mounted writable, written to in every way, checked again and
-//! closed. Errors are fine; a panic or a write that never ends is the bug.
+//! checked, mounted writable with a repair journal, written to in every way,
+//! checked again and closed. Errors are fine; a panic or a write that never
+//! ends is the bug.
 
 #![no_main]
 
@@ -22,6 +23,7 @@ use atlas_fs_core::fs::{
     Timestamp,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+use atlas_fs_core::repair::{RepairJournal, Saved};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_VOLUME: u64 = 64 << 20;
@@ -105,6 +107,17 @@ impl BlockTarget for Sparse {
     }
 }
 
+/// Takes every repair.
+#[derive(Debug)]
+struct Keep;
+
+impl RepairJournal for Keep {
+    fn save(&self, _: &str, _: &[Saved]) -> Result<()> {
+        Ok(())
+    }
+    fn note(&self, _: &str, _: &str) {}
+}
+
 fuzz_target!(|data: &[u8]| {
     let Ok(geo) = atlas_exfat::boot::parse(data) else {
         return;
@@ -116,7 +129,8 @@ fuzz_target!(|data: &[u8]| {
         written: Mutex::new(BTreeMap::new()),
     });
     let _ = atlas_exfat::write::check(target.clone());
-    let Ok(fs) = atlas_exfat::write::mount_writable(target.clone(), Default::default()) else {
+    let options = atlas_exfat::write::WriteOptions::default().with_repair(Arc::new(Keep));
+    let Ok(fs) = atlas_exfat::write::mount_writable(target.clone(), options) else {
         return;
     };
     // The last bytes of the input steer the choices.

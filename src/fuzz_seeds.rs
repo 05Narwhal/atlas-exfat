@@ -33,7 +33,27 @@ mod tests {
     /// The largest input the fuzz run accepts (`-max_len=1048576`).
     const MAX_SEED: usize = 1 << 20;
 
-    /// Writes the seeds into `$ATLAS_FUZZ_SEEDS/exfat_mount`, with an `exfat-`
+    /// A blank volume with one fault of the allocation: its last cluster marked used and
+    /// ended in the FAT while nothing owns it, or (`owned`) the root's cluster marked free.
+    fn faulty(mut image: Vec<u8>, owned: bool) -> Vec<u8> {
+        let geo = crate::boot::parse(&image).expect("boot sector");
+        let heap = usize::try_from(geo.heap_offset).expect("offset");
+        let cluster = if owned {
+            geo.root_cluster
+        } else {
+            geo.last_cluster()
+        };
+        // The bitmap is cluster 2: the heap's first bytes.
+        let bit = usize::try_from(cluster - 2).expect("cluster");
+        image[heap + bit / 8] ^= 1 << (bit % 8);
+        if !owned {
+            let at = usize::try_from(geo.fat_offset + u64::from(cluster) * 4).expect("offset");
+            image[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        image
+    }
+
+    /// Writes the seeds into `$ATLAS_FUZZ_SEEDS/exfat_mount` and `exfat_write`, with an `exfat-`
     /// prefix so other seeds in that folder stay. Run it with
     /// `cargo test --lib write_fuzz_seeds -- --ignored`.
     #[test]
@@ -43,9 +63,23 @@ mod tests {
             return;
         };
         let mount_dir = Path::new(&root).join("exfat_mount");
+        let write_dir = Path::new(&root).join("exfat_write");
         fs::create_dir_all(&mount_dir).expect("create seed directory");
+        fs::create_dir_all(&write_dir).expect("create seed directory");
         for (name, image) in volumes() {
             fs::write(mount_dir.join(name), &image).expect("write mount seed");
+            // The writer starts from the same volumes.
+            fs::write(write_dir.join(name), &image).expect("write seed");
+            // And the blank ones with a fault, so that the repair runs from the start.
+            if name.starts_with("exfat-blank") {
+                for (suffix, owned) in [("lost", false), ("unmarked", true)] {
+                    fs::write(
+                        write_dir.join(format!("{name}-{suffix}")),
+                        faulty(image.clone(), owned),
+                    )
+                    .expect("write seed");
+                }
+            }
         }
     }
 

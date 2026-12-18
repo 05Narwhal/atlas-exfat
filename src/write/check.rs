@@ -25,7 +25,10 @@ use atlas_fs_core::io::block::BlockSource;
 use super::entries::{UNITS_PER_NAME, set_checksum};
 use super::upcase::{Upcase, table_checksum};
 use crate::boot::{self, FLAG_MEDIA_FAILURE, FLAG_VOLUME_DIRTY, Geometry};
-use crate::dir::{Meta, SLOT, TYPE_FILE, TYPE_NAME, TYPE_STREAM, find_bitmap, find_upcase};
+use crate::dir::{
+    Meta, SLOT, TYPE_BITMAP, TYPE_FILE, TYPE_LABEL, TYPE_NAME, TYPE_STREAM, TYPE_UPCASE,
+    find_bitmap, find_upcase,
+};
 use crate::table::{ExTable, Next, follow};
 
 use ProblemKind::{Damage, Leftover};
@@ -34,6 +37,12 @@ use ProblemKind::{Damage, Leftover};
 const PIECE: usize = 1 << 16;
 /// Most bytes of one folder read.
 const MAX_DIR: u64 = crate::MAX_DIR_BYTES;
+/// The FAT's bad-cluster mark.
+const BAD: u32 = 0xFFFF_FFF7;
+/// Entry types the check knows own no clusters, and the vendor extension.
+const TYPE_GUID: u8 = 0xA0;
+const TYPE_PADDING: u8 = 0xA1;
+const TYPE_VENDOR_EXTENSION: u8 = 0xE0;
 
 /// Checks the exFAT volume in `source`. Never writes. Fails only when the
 /// volume cannot be read at all (its boot sector, its FAT, a device error).
@@ -41,24 +50,31 @@ pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
     Ok(inspect(source, false, &[])?.report)
 }
 
+/// The most clusters of each kind a repair touches. What is beyond stays for a
+/// checker (more owned-but-free clusters than this refuse the volume).
+pub(super) const MOST_LISTED: usize = 1 << 20;
+
 /// What a check found, with what a repair needs.
 pub(super) struct Inspection {
     pub report: CheckReport,
-    /// One bit per cluster that something owns (or that is reserved).
-    used: Vec<u64>,
     /// The walk may not have reached everything that is in use (a folder it
     /// could not read in full, an entry of a kind it does not follow), so
     /// "nothing owns it" is not to be acted on.
     pub unsure: bool,
-    /// Damage other than clusters that are owned but free in the bitmap.
-    pub other_damage: bool,
-}
-
-impl Inspection {
-    /// True when something owns `cluster` or it is reserved.
-    pub fn is_used(&self, cluster: u32) -> bool {
-        bit_set(&self.used, cluster)
-    }
+    /// The first damage other than clusters that are owned but free in the
+    /// bitmap.
+    pub other_damage: Option<String>,
+    /// Clusters the bitmap marks used that nothing owns (not the ones marked
+    /// bad), in order, at most [`MOST_LISTED`].
+    pub lost: Vec<u32>,
+    /// Clusters nothing owns whose FAT entry is a link or an end mark, in
+    /// order, at most [`MOST_LISTED`].
+    pub stale: Vec<u32>,
+    /// Clusters something owns that the bitmap marks free, in order, at most
+    /// [`MOST_LISTED`].
+    pub unmarked: Vec<u32>,
+    /// How many clusters are owned but free, listed or not.
+    pub unmarked_count: u64,
 }
 
 fn bit_set(bits: &[u64], c: u32) -> bool {
@@ -96,16 +112,23 @@ pub(super) fn inspect(
         heads: HashMap::new(),
         reserved,
         unsure: false,
-        other_damage: false,
+        other_damage: None,
         system_entries: 0,
+        lost: Vec::new(),
+        stale: Vec::new(),
+        unmarked: Vec::new(),
+        unmarked_count: 0,
     };
     walk.boot(&sector, mounted)?;
     walk.tree()?;
     Ok(Inspection {
         report: walk.report,
-        used: walk.used,
         unsure: walk.unsure,
         other_damage: walk.other_damage,
+        lost: walk.lost,
+        stale: walk.stale,
+        unmarked: walk.unmarked,
+        unmarked_count: walk.unmarked_count,
     })
 }
 
@@ -122,10 +145,14 @@ struct Walk<'a> {
     heads: HashMap<u32, (u64, u8, u16)>,
     reserved: &'a [u32],
     unsure: bool,
-    other_damage: bool,
+    other_damage: Option<String>,
     /// Bitmap and up-case entries met: more than the root's two means a
     /// cluster run the walk does not follow.
     system_entries: u32,
+    lost: Vec<u32>,
+    stale: Vec<u32>,
+    unmarked: Vec<u32>,
+    unmarked_count: u64,
 }
 
 /// A folder to read.
@@ -138,8 +165,8 @@ struct Folder {
 
 impl Walk<'_> {
     fn add(&mut self, kind: ProblemKind, message: String) {
-        if kind == Damage {
-            self.other_damage = true;
+        if kind == Damage && self.other_damage.is_none() {
+            self.other_damage = Some(message.clone());
         }
         self.report.add(kind, message);
     }
@@ -387,19 +414,7 @@ impl Walk<'_> {
             );
         }
         if let Some((sum, first, len)) = upcase_entry {
-            let clusters = len.div_ceil(cs);
-            self.claim_chain("the up-case table", first, true, clusters, false);
-            if let Some(at) = self.geo.cluster_offset(first)
-                && len <= super::upcase::MAX_TABLE_BYTES
-            {
-                let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(0)];
-                if self.source.read_at(at, &mut bytes).is_ok() {
-                    if table_checksum(&bytes) != sum {
-                        self.add(Damage, "the up-case table's checksum is wrong".to_owned());
-                    }
-                    self.upcase = Upcase::parse(&bytes);
-                }
-            }
+            self.upcase_table(sum, first, len)?;
         } else {
             self.add(Damage, "the root folder has no up-case table".to_owned());
         }
@@ -422,8 +437,43 @@ impl Walk<'_> {
         for &cluster in self.reserved {
             self.claim(cluster);
         }
-        self.bitmap(&bitmap_bytes);
+        self.bitmap(&bitmap_bytes)?;
         self.fat_leftovers()?;
+        Ok(())
+    }
+
+    /// Claims and reads the up-case table: by its FAT chain when that holds it
+    /// all, else as one run without FAT entries (as the mount reads it).
+    fn upcase_table(&mut self, sum: u32, first: u32, len: u64) -> Result<()> {
+        let clusters = len.div_ceil(u64::from(self.geo.cluster_size));
+        if len > super::upcase::MAX_TABLE_BYTES {
+            self.add(Damage, "the up-case table is too long".to_owned());
+            return Ok(());
+        }
+        let chain = follow(
+            self.geo,
+            self.table,
+            Arc::clone(self.source),
+            first,
+            clusters,
+        )?
+        .with_size(len);
+        let run = chain.broken().is_some() || chain.len() < len;
+        self.claim_chain("the up-case table", first, run, clusters, false);
+        let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(0)];
+        let read = if run {
+            self.geo
+                .cluster_offset(first)
+                .is_some_and(|at| self.source.read_at(at, &mut bytes).is_ok())
+        } else {
+            chain.read_at(0, &mut bytes).is_ok()
+        };
+        if read {
+            if table_checksum(&bytes) != sum {
+                self.add(Damage, "the up-case table's checksum is wrong".to_owned());
+            }
+            self.upcase = Upcase::parse(&bytes);
+        }
         Ok(())
     }
 
@@ -440,6 +490,16 @@ impl Walk<'_> {
         while let Some(&slot) = slots.get(i) {
             let t = slot.first().copied().unwrap_or(0);
             if t == 0 {
+                // A live entry past the end: a stretch of the folder was
+                // wiped, and what it lists was not walked.
+                if slots
+                    .get(i..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|s| s.first().is_some_and(|&t| t & 0x80 != 0))
+                {
+                    self.unsure = true;
+                }
                 break;
             }
             if t == TYPE_STREAM || t == TYPE_NAME {
@@ -451,6 +511,21 @@ impl Walk<'_> {
                 continue;
             }
             if t != TYPE_FILE {
+                match t {
+                    // The root's bitmap and up-case table: any more of them
+                    // own clusters the walk does not follow.
+                    TYPE_BITMAP | TYPE_UPCASE => {
+                        self.system_entries = self.system_entries.saturating_add(1);
+                        if self.system_entries > 2 {
+                            self.unsure = true;
+                        }
+                    }
+                    // The label, the volume GUID and padding own none.
+                    TYPE_LABEL | TYPE_GUID | TYPE_PADDING => {}
+                    // In use and of a kind not followed: it may own clusters.
+                    _ if t & 0x80 != 0 => self.unsure = true,
+                    _ => {}
+                }
                 i = i.saturating_add(1);
                 continue;
             }
@@ -512,6 +587,17 @@ impl Walk<'_> {
             if !named {
                 self.add(Damage, format!("{path}: the name entries are not there"));
                 continue;
+            }
+            // A secondary past the names that is not a vendor extension may own
+            // clusters (a vendor allocation does).
+            if set
+                .as_chunks::<SLOT>()
+                .0
+                .iter()
+                .skip(name_entries.saturating_add(2))
+                .any(|s| s.first() != Some(&TYPE_VENDOR_EXTENSION))
+            {
+                self.unsure = true;
             }
             let stored = u16::from_le_bytes([
                 set.get(2).copied().unwrap_or(0),
@@ -593,6 +679,7 @@ impl Walk<'_> {
                     true,
                 );
             } else if meta.first_cluster != 0 {
+                self.unsure = true;
                 self.add(Leftover, format!("{path}: an empty file names a cluster"));
             } else if meta.contiguous() {
                 self.add(
@@ -604,9 +691,9 @@ impl Walk<'_> {
     }
 
     /// The bitmap against what is owned.
-    fn bitmap(&mut self, bits: &[u8]) {
+    fn bitmap(&mut self, bits: &[u8]) -> Result<()> {
         if bits.is_empty() {
-            return;
+            return Ok(());
         }
         let total = self.geo.cluster_count;
         let mut lost = 0u64;
@@ -617,20 +704,29 @@ impl Walk<'_> {
             let i = usize::try_from(c.saturating_sub(2)).unwrap_or(usize::MAX);
             let marked = bits.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1);
             let owned = self.is_used(c);
-            if marked && !owned {
+            // A cluster marked bad stays marked: that keeps it out of use.
+            if marked && !owned && self.table.entry(c)? != BAD {
                 lost = lost.saturating_add(1);
                 if first_lost == 0 {
                     first_lost = c;
+                }
+                if self.lost.len() < MOST_LISTED {
+                    self.lost.push(c);
                 }
             } else if owned && !marked {
                 unmarked = unmarked.saturating_add(1);
                 if first_unmarked == 0 {
                     first_unmarked = c;
                 }
+                if self.unmarked.len() < MOST_LISTED {
+                    self.unmarked.push(c);
+                }
             }
         }
+        self.unmarked_count = unmarked;
         if unmarked > 0 {
-            self.add(
+            // Past `add`: the one damage a repair can put right.
+            self.report.add(
                 Damage,
                 format!(
                     "{unmarked} clusters are owned but free in the bitmap (the first is {first_unmarked})"
@@ -643,6 +739,7 @@ impl Walk<'_> {
                 format!("{lost} clusters are marked used and nothing owns them (the first is {first_lost})"),
             );
         }
+        Ok(())
     }
 
     /// FAT entries of clusters nobody owns.
@@ -665,10 +762,16 @@ impl Walk<'_> {
             for (k, w) in dst.as_chunks::<4>().0.iter().enumerate() {
                 let c =
                     u32::try_from(at.saturating_add(u64::try_from(k).unwrap_or(0))).unwrap_or(0);
-                if c >= 2 && u32::from_le_bytes(*w) != 0 && !self.is_used(c) {
+                let v = u32::from_le_bytes(*w);
+                if c >= 2 && v != 0 && v != BAD && !self.is_used(c) {
                     stale = stale.saturating_add(1);
                     if first_stale == 0 {
                         first_stale = c;
+                    }
+                    // Only a link or an end mark is zeroed.
+                    let chained = v == u32::MAX || (2..=self.geo.last_cluster()).contains(&v);
+                    if chained && self.stale.len() < MOST_LISTED {
+                        self.stale.push(c);
                     }
                 }
             }

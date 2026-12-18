@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-exfat.svg)](https://crates.io/crates/atlas-exfat) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-exfat/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-exfat/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-exfat.svg)
 
-**A read-only exFAT reader.**
+**An exFAT reader and writer.**
 
 exFAT is the default on SDXC cards, large USB drives and many cameras. `atlas-exfat` mounts such a volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so it is used exactly like the other `atlas-*` readers.
 
@@ -42,13 +42,21 @@ Node ids are the volume byte offset of the file entry set's primary; the root is
 
 Builds on `atlas-fat` for the cluster-chain walker.
 
+## Writing
+
+`write::mount_writable` takes a `BlockTarget` and creates files and folders, overwrites, renames and moves, removes, and sets times and attributes; `write::check` reports what is wrong without writing. exFAT has no journal, so writes are ordered so that a cut leaves only what a checker repairs without losing a file. `VolumeDirty` is set while mounted and cleared by `close`, with `PercentInUse`.
+
+It refuses, writing nothing: a volume not removed cleanly or with a medium failure noted, TexFAT, a damaged up-case table, a medium shorter than the volume, and a volume the check finds damaged (the whole volume is checked at the mount). An operation is refused when it cannot be made safely: changing or growing an entry set that straddles a sector in a way one write cannot make, a folder over 256 MiB, a name Windows refuses.
+
+With a repair journal (`WriteOptions::with_repair`), the first change also frees lost clusters, zeroes the FAT links of clusters nothing owns and marks used the clusters that files own but the bitmap has free, after the journal has kept the old bytes. Without a journal nothing is repaired, and a volume with the last fault is refused. Clusters marked bad or kept by BitLocker are never freed, nothing is freed when the walk may have missed something, and the journal does not keep a freed cluster's data. exFAT keeps no free count but `PercentInUse`, which `close` writes.
+
 ## Safety and robustness
 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writes only when asked.** `mount` never writes; only `write::mount_writable` does.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the reader and the writer on arbitrary bytes.
 
 ## Feature flags
 
@@ -123,7 +131,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Check | - | real images (`release:exFAT`) |
 | Crash safety | - | real images (`release:exFAT`): a lost cluster is put right by chkdsk /f |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
-| Repair inside a write | - | not supported: lost clusters, bitmap mismatch (lane M) |
+| Repair inside a write | - | generated images (`test:lost_clusters_are_freed_at_the_first_write_with_the_old_bytes_kept`): lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images judged by fsck.exfat, no chkdsk run on a repaired volume |
 
 Names: up to 255 UTF-16 units, UTF-16, folded by the volume's up-case table; refused: control characters and the characters Windows refuses.
 <!-- /capabilities:exfat -->

@@ -31,7 +31,9 @@ const EXFAT_WRITE: &[Cell] = &[
         .proof("release:exFAT")
         .note("a lost cluster is put right by chkdsk /f"),
     Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
-    Cell::new(F::RepairInWrite, L::NotSupported).note("lost clusters, bitmap mismatch (lane M)"),
+    Cell::new(F::RepairInWrite, L::GeneratedImages)
+        .proof("test:lost_clusters_are_freed_at_the_first_write_with_the_old_bytes_kept")
+        .note("lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images judged by fsck.exfat, no chkdsk run on a repaired volume"),
 ];
 
 /// What this crate reads and writes, per feature, and how each is known.

@@ -213,6 +213,30 @@ impl Bitmap {
         self.pieces(lo, hi)
     }
 
+    /// The on-disk pieces that hold the bits of every `(first, count)` run, each byte once.
+    pub fn pieces_of(&self, runs: &[(u32, u32)]) -> Vec<(u64, Vec<u8>)> {
+        let mut spans: Vec<(usize, usize)> = runs
+            .iter()
+            .filter_map(|&(first, n)| {
+                let lo = usize::try_from(first.checked_sub(2)?).ok()?;
+                let hi = lo.checked_add(usize::try_from(n).ok()?.checked_sub(1)?)?;
+                Some((lo / 8, hi / 8))
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in spans {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        merged
+            .into_iter()
+            .flat_map(|(lo, hi)| self.pieces(lo, hi))
+            .collect()
+    }
+
     /// The on-disk pieces for bitmap bytes `lo..=hi`.
     fn pieces(&self, lo: usize, hi: usize) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();

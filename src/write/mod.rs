@@ -26,6 +26,23 @@
 //! [`FileSystemWrite::close`], with `PercentInUse`; both lie outside the boot
 //! checksum, so the checksum region is never rewritten.
 //!
+//! **Repair.** [`mount_writable`] checks the whole volume first and refuses one
+//! with damage (a chain that runs into a free cluster, two files in one
+//! cluster, a wrong set checksum). With a [`RepairJournal`] in
+//! [`WriteOptions`], the first change also puts right small faults of the
+//! allocation, and nothing more: clusters the bitmap marks used that nothing
+//! owns are freed, FAT links and end marks of clusters nothing owns are zeroed,
+//! and clusters that files own but the bitmap marks free are marked used.
+//! Clusters marked bad and reserved ones are never freed, and nothing is freed
+//! when the walk may have missed something (a live entry past a folder's end,
+//! an entry of a kind it does not follow, a chain longer than its file). The
+//! journal keeps the bitmap bytes and FAT entries as they were before anything
+//! changes. Without a journal nothing is repaired, and a volume whose bitmap
+//! marks a file's cluster free is refused (as it is when the journal cannot
+//! keep the old bytes: each change then fails). The journal does not keep a
+//! freed cluster's data: a later write may reuse it. `PercentInUse`, the only
+//! free count exFAT keeps, is written at [`FileSystemWrite::close`].
+//!
 //! **Node ids** are the volume offset of the set's primary entry, as in the
 //! reader. A rename or move that has to put the set somewhere else gives it a
 //! new id.
@@ -35,6 +52,8 @@ mod check;
 mod dirs;
 mod entries;
 pub mod names;
+#[cfg(test)]
+mod repair_tests;
 #[cfg(test)]
 mod tests;
 mod upcase;
@@ -52,6 +71,7 @@ use atlas_fs_core::fs::{
     WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+use atlas_fs_core::repair::{RepairJournal, Saved};
 
 use crate::ExFat;
 use crate::boot::{
@@ -94,6 +114,9 @@ pub struct WriteOptions {
     /// measured, Windows 11), so the allocator never hands them out; mounting refuses a volume
     /// where one is free in the bitmap, which would let a write overwrite BitLocker's data.
     pub reserved: Vec<Range<u64>>,
+    /// Where the old bytes of a repair are kept. `None` (the default): the writer repairs
+    /// nothing. See the module documentation for what it repairs.
+    pub repair: Option<Arc<dyn RepairJournal>>,
 }
 
 impl WriteOptions {
@@ -102,7 +125,15 @@ impl WriteOptions {
         Self {
             utc_offset_secs,
             reserved: Vec::new(),
+            repair: None,
         }
+    }
+
+    /// The same options with a journal for repairs, which allows them.
+    #[must_use]
+    pub fn with_repair(mut self, journal: Arc<dyn RepairJournal>) -> Self {
+        self.repair = Some(journal);
+        self
     }
 
     /// The same options for a volume inside BitLocker, whose `reserved` ranges (of the decrypted
@@ -145,6 +176,8 @@ struct State {
     /// Clusters in use, kept as operations change them.
     used: u64,
     closed: bool,
+    /// What the mount's check found to put right, until the first change does.
+    repair: Option<check::Inspection>,
 }
 
 /// An exFAT volume mounted for writing.
@@ -155,6 +188,10 @@ pub struct ExFatWrite {
     table: Arc<ExTable>,
     opts: WriteOptions,
     upcase: Upcase,
+    /// The clusters of [`WriteOptions::reserved`].
+    reserved: Vec<u32>,
+    /// A short name for the volume in the repair journal.
+    label: String,
     state: Mutex<State>,
 }
 
@@ -163,15 +200,18 @@ const _: () = {
     assert_send_sync::<ExFatWrite>();
 };
 
-/// Mounts the exFAT volume in `target` for writing. Nothing is written to a
+/// Mounts the exFAT volume in `target` for writing, after checking all of it
+/// (see the module documentation). Nothing is written to a
 /// volume that is refused; a volume that is mounted gets `VolumeDirty` until
 /// [`FileSystemWrite::close`].
 ///
 /// Refused, with a reason: a volume not cleanly unmounted or with a medium
 /// failure noted (a checker has to run first), TexFAT (two FATs), an up-case
-/// table whose checksum is wrong, and a medium shorter than the volume.
+/// table whose checksum is wrong, a medium shorter than the volume, and a
+/// volume the check finds damaged.
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFatWrite> {
     let writer = open_checked(target, opts)?;
+    writer.examine()?;
     writer.set_dirty(true)?;
     Ok(writer)
 }
@@ -291,19 +331,18 @@ fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFa
     })?;
     let upcase = load_upcase(&geo, &table, &source, sum, up_first, up_len)?;
     let bitmap = Bitmap::load(&source, &geo, &table, bm_first, bm_len)?;
+    let mut reserved = Vec::new();
     for range in &opts.reserved {
-        reserved_clusters(&geo, range)?
-            .into_iter()
-            .try_for_each(|c| {
-                if bitmap.is_free_run(c, 1) {
-                    Err(refuse(
-                        "BitLocker's reserved space is not marked used in the file system, so writing could overwrite it",
-                    ))
-                } else {
-                    Ok(())
-                }
-            })?;
+        for c in reserved_clusters(&geo, range)? {
+            if bitmap.is_free_run(c, 1) {
+                return Err(refuse(
+                    "BitLocker's reserved space is not marked used in the file system, so writing could overwrite it",
+                ));
+            }
+            reserved.push(c);
+        }
     }
+    let label = format!("exfat-{:08X}", geo.serial);
     let used = bitmap.used();
     let writer = ExFatWrite {
         reader,
@@ -312,6 +351,8 @@ fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFa
         table,
         opts,
         upcase,
+        reserved,
+        label,
         state: Mutex::new(State {
             dirs: HashMap::new(),
             owners: HashMap::new(),
@@ -321,9 +362,22 @@ fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFa
             hint: 2,
             used,
             closed: false,
+            repair: None,
         }),
     };
     Ok(writer)
+}
+
+/// The clusters of `sorted` (ascending) as `(first, count)` runs.
+fn cluster_runs(sorted: &[u32]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &c in sorted {
+        match out.last_mut() {
+            Some((first, n)) if first.checked_add(*n) == Some(c) => *n = n.saturating_add(1),
+            _ => out.push((c, 1)),
+        }
+    }
+    out
 }
 
 /// Reads the up-case table and checks its checksum.
@@ -432,14 +486,150 @@ impl ExFatWrite {
         Ok(())
     }
 
-    /// A write after [`FileSystemWrite::close`] (the app closes a volume that has been quiet for
-    /// a while and keeps writing on): `VolumeDirty` is set again before anything is written, as
-    /// at the mount.
-    fn reopen(&self, st: &mut State) -> Result<()> {
+    /// Before every change. A write after [`FileSystemWrite::close`] (the app closes a volume
+    /// that has been quiet for a while and keeps writing on) sets `VolumeDirty` again, as the
+    /// mount does; the first change repairs what the mount found.
+    fn begin_write(&self, st: &mut State) -> Result<()> {
         if st.closed {
             self.set_dirty(true)?;
             st.closed = false;
         }
+        if let Some(found) = st.repair.take() {
+            self.repair(st, found)?;
+        }
+        Ok(())
+    }
+
+    // ---- check and repair ----
+
+    /// Reads the whole volume before the mount writes anything: damage refuses it, and what may
+    /// be repaired is remembered.
+    fn examine(&self) -> Result<()> {
+        let source: Arc<dyn BlockSource> = self.target.clone();
+        let found = check::inspect(source, false, &self.reserved)?;
+        // Owned but free in the bitmap is put right by the first write, so only with a journal,
+        // and only when every such cluster is listed.
+        let damage = found.other_damage.clone().or_else(|| {
+            let beyond = found.unmarked_count > found.unmarked.len() as u64;
+            (found.unmarked_count > 0 && (self.opts.repair.is_none() || beyond)).then(|| {
+                format!(
+                    "{} clusters that files own are free in the allocation bitmap",
+                    found.unmarked_count
+                )
+            })
+        });
+        if let Some(damage) = damage {
+            return Err(Error::ReadOnly {
+                reason: format!(
+                    "the volume is damaged ({damage}): run Windows' disk check on it first"
+                )
+                .into(),
+            });
+        }
+        let faults =
+            !(found.lost.is_empty() && found.stale.is_empty() && found.unmarked.is_empty());
+        if self.opts.repair.is_some() && faults {
+            self.lock().repair = Some(found);
+        }
+        Ok(())
+    }
+
+    /// The bytes on the volume that writing `pieces` of the bitmap and `spans` of the FAT
+    /// changes.
+    fn old_bytes(&self, pieces: &[(u64, Vec<u8>)], spans: &[(u64, Vec<u8>)]) -> Result<Vec<Saved>> {
+        let bitmap = pieces.iter().map(|(at, new)| (*at, new.len()));
+        let fat = spans
+            .iter()
+            .map(|(pos, new)| (self.table.offset().saturating_add(*pos), new.len()));
+        bitmap
+            .chain(fat)
+            .map(|(offset, len)| {
+                let mut bytes = vec![0u8; len];
+                self.target.read_at(offset, &mut bytes)?;
+                Ok(Saved { offset, bytes })
+            })
+            .collect()
+    }
+
+    /// Puts right what the mount's check found, after the journal has the bytes this changes.
+    /// Every way out says what happened. Fails, changing nothing, when clusters that files own
+    /// are free in the bitmap and the old bytes cannot be kept: writing on would hand them out.
+    fn repair(&self, st: &mut State, found: check::Inspection) -> Result<()> {
+        let Some(journal) = self.opts.repair.clone() else {
+            return Ok(());
+        };
+        let note = |line: &str| journal.note(&self.label, line);
+        // Freeing on an unsure walk could free a file; marking what is owned only takes space.
+        let (lost, stale): (&[u32], &[u32]) = if found.unsure {
+            (&[], &[])
+        } else {
+            (&found.lost, &found.stale)
+        };
+        if found.unsure && !(found.lost.is_empty() && found.stale.is_empty()) {
+            note("clusters that look lost were left: the check may have missed a file");
+        }
+        if lost.is_empty() && stale.is_empty() && found.unmarked.is_empty() {
+            return Ok(());
+        }
+        let undo = stale
+            .iter()
+            .map(|&c| Ok((c, self.table.entry(c)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let freed = cluster_runs(lost);
+        let marked = cluster_runs(&found.unmarked);
+        for &(first, n) in &marked {
+            st.bitmap.set(first, n, true);
+        }
+        for &(first, n) in &freed {
+            st.bitmap.set(first, n, false);
+        }
+        let mut pieces = st.bitmap.pieces_of(&marked);
+        pieces.extend(st.bitmap.pieces_of(&freed));
+        let zeroed: Vec<(u32, u32)> = stale.iter().map(|&c| (c, 0)).collect();
+        let spans = self.table.apply(&zeroed);
+        st.used = st.bitmap.used();
+        let kept = self
+            .old_bytes(&pieces, &spans)
+            .and_then(|saved| journal.save(&self.label, &saved));
+        if let Err(error) = kept {
+            for &(first, n) in &marked {
+                st.bitmap.set(first, n, false);
+            }
+            for &(first, n) in &freed {
+                st.bitmap.set(first, n, true);
+            }
+            self.table.apply(&undo);
+            st.used = st.bitmap.used();
+            if found.unmarked.is_empty() {
+                note(&format!(
+                    "repair skipped, the old bytes could not be kept: {error}"
+                ));
+                return Ok(());
+            }
+            let reason = format!(
+                "clusters that files own are free in the bitmap and the old bytes could not be kept: {error}"
+            );
+            note(&format!("write refused: {reason}"));
+            st.repair = Some(found);
+            return Err(Error::ReadOnly {
+                reason: reason.into(),
+            });
+        }
+        let done: Vec<String> = [
+            (lost.len(), "lost clusters freed"),
+            (stale.len(), "stale FAT entries zeroed"),
+            (found.unmarked.len(), "clusters that files own marked used"),
+        ]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        self.persist_bitmap(pieces)?;
+        for (pos, bytes) in &spans {
+            self.write(self.table.offset().saturating_add(*pos), bytes)?;
+        }
+        self.target.flush()?;
+        note(&done.join(", "));
         Ok(())
     }
 
@@ -1352,7 +1542,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         let pkey = self.dir_key(st, parent)?;
         self.load_dir(st, pkey)?;
@@ -1417,7 +1607,7 @@ impl FileSystemWrite for ExFatWrite {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<NodeId> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         let pkey = self.dir_key(st, parent)?;
         self.load_dir(st, pkey)?;
@@ -1464,7 +1654,7 @@ impl FileSystemWrite for ExFatWrite {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         let (key, slot, meta) = self.locate(st, node)?;
         if meta.is_dir() {
@@ -1525,7 +1715,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         let (key, slot, meta) = self.locate(st, node)?;
         let nkey = self.dir_key(st, new_parent)?;
@@ -1620,7 +1810,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn remove(&self, node: NodeId) -> Result<()> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         if node.0 == self.reader.root().0 {
             return Err(Error::InvalidName {
@@ -1670,7 +1860,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         let (key, slot, _) = self.locate(st, node)?;
         let off = self.opts.utc_offset_secs;
@@ -1686,7 +1876,7 @@ impl FileSystemWrite for ExFatWrite {
 
     fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
         let mut st = self.lock();
-        self.reopen(&mut st)?;
+        self.begin_write(&mut st)?;
         let st = &mut *st;
         let (key, slot, meta) = self.locate(st, node)?;
         let mut attr = meta.attr & ATTR_DIRECTORY;
@@ -1711,7 +1901,7 @@ impl FileSystemWrite for ExFatWrite {
         // Held so that no write moves the volume under the check.
         let st = self.lock();
         let source: Arc<dyn BlockSource> = self.target.clone();
-        Ok(check::inspect(source, !st.closed, &[])?.report)
+        Ok(check::inspect(source, !st.closed, &self.reserved)?.report)
     }
 
     fn close(&self) -> Result<()> {
