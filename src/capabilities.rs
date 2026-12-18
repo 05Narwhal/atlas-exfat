@@ -22,18 +22,22 @@ const EXFAT_READ: &[Cell] = &[
 const EXFAT_WRITE: &[Cell] = &[
     Cell::new(F::Create, L::RealImages)
         .proof("release:exFAT")
-        .note("fsck.exfat and Windows chkdsk"),
-    Cell::new(F::Rename, L::RealImages).proof("release:exFAT"),
+        .note("fsck.exfat and Windows chkdsk; the mount for writing refuses, writing nothing: a volume left dirty or with a medium failure noted, TexFAT, a damaged up-case table, a medium shorter than the volume, and a volume its check finds damaged; also refused: a name Windows refuses, a folder over 256 MiB"),
+    Cell::new(F::Rename, L::RealImages)
+        .proof("release:exFAT")
+        .note("refused when one write cannot make it: an entry set or a folder's own set that straddles a sector (copy to a new name instead)"),
     Cell::new(F::Remove, L::RealImages).proof("release:exFAT"),
     Cell::new(F::Overwrite, L::RealImages).proof("release:exFAT"),
-    Cell::new(F::Check, L::RealImages).proof("release:exFAT"),
+    Cell::new(F::Check, L::RealImages)
+        .proof("release:exFAT")
+        .note("reports, never writes"),
     Cell::new(F::CrashSafety, L::RealImages)
         .proof("release:exFAT")
         .note("a lost cluster is put right by chkdsk /f"),
     Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::RepairInWrite, L::GeneratedImages)
         .proof("test:lost_clusters_are_freed_at_the_first_write_with_the_old_bytes_kept")
-        .note("lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images judged by fsck.exfat, no chkdsk run on a repaired volume"),
+        .note("lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images: fsck.exfat -n flags a file's free cluster before the repair and is clean after (fsck.exfat -p fixes that one the same way, by setting the bit); it does not look for lost clusters, so there it confirms the result and not the fault; no chkdsk run on a repaired volume"),
 ];
 
 /// What this crate reads and writes, per feature, and how each is known.

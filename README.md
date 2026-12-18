@@ -124,14 +124,14 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Hard links | n/a | n/a |
 | Symbolic links | n/a | n/a |
 | Compression | n/a | n/a |
-| Create | - | real images (`release:exFAT`): fsck.exfat and Windows chkdsk |
-| Rename and move | - | real images (`release:exFAT`) |
+| Create | - | real images (`release:exFAT`): fsck.exfat and Windows chkdsk; the mount for writing refuses, writing nothing: a volume left dirty or with a medium failure noted, TexFAT, a damaged up-case table, a medium shorter than the volume, and a volume its check finds damaged; also refused: a name Windows refuses, a folder over 256 MiB |
+| Rename and move | - | real images (`release:exFAT`): refused when one write cannot make it: an entry set or a folder's own set that straddles a sector (copy to a new name instead) |
 | Remove | - | real images (`release:exFAT`) |
 | Overwrite | - | real images (`release:exFAT`) |
-| Check | - | real images (`release:exFAT`) |
+| Check | - | real images (`release:exFAT`): reports, never writes |
 | Crash safety | - | real images (`release:exFAT`): a lost cluster is put right by chkdsk /f |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
-| Repair inside a write | - | generated images (`test:lost_clusters_are_freed_at_the_first_write_with_the_old_bytes_kept`): lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images judged by fsck.exfat, no chkdsk run on a repaired volume |
+| Repair inside a write | - | generated images (`test:lost_clusters_are_freed_at_the_first_write_with_the_old_bytes_kept`): lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images: fsck.exfat -n flags a file's free cluster before the repair and is clean after (fsck.exfat -p fixes that one the same way, by setting the bit); it does not look for lost clusters, so there it confirms the result and not the fault; no chkdsk run on a repaired volume |
 
 Names: up to 255 UTF-16 units, UTF-16, folded by the volume's up-case table; refused: control characters and the characters Windows refuses.
 <!-- /capabilities:exfat -->
