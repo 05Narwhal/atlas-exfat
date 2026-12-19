@@ -34,6 +34,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = volume.info();
     let root = volume.root();
     let _ = volume.metadata(root);
+    // What the volume says of itself reads the FAT, bitmap, root folder and descriptors again.
+    let _ = (volume.identity(), volume.volume_uuid(), volume.health());
+    let _ = volume.link_count(root);
     let _ = volume.allocation_map(MAX_ALLOCATION_BUCKETS);
     let _ = volume.allocation_map(3);
     // Ids a caller could not have been given must fail cleanly.

@@ -130,6 +130,8 @@ fuzz_target!(|data: &[u8]| {
     });
     let _ = atlas_exfat::write::check(target.clone());
     let options = atlas_exfat::write::WriteOptions::default().with_repair(Arc::new(Keep));
+    // The preflight reads the whole volume, as the mount does, and writes nothing.
+    let _ = atlas_exfat::write::write_check_with(target.clone(), options.clone());
     let Ok(fs) = atlas_exfat::write::mount_writable(target.clone(), options) else {
         return;
     };
