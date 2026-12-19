@@ -79,7 +79,8 @@ use atlas_fat::chain::Chain;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem,
-    MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeInfo,
+    MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeHealth, VolumeIdentity,
+    VolumeInfo, VolumeUuid,
 };
 use atlas_fs_core::io::block::{BlockSource, check_range};
 
@@ -89,6 +90,7 @@ use table::ExTable;
 
 pub mod boot;
 pub mod dir;
+mod health;
 // Seed inputs for the fuzz targets; `volumes()` is shared with Disk Atlas, which adds the probe heads.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -107,6 +109,9 @@ const PAIR: usize = 2 * SLOT;
 pub const MAX_DIR_BYTES: u64 = 256 * 1024 * 1024;
 /// Most sets that straddle a cluster boundary kept for `metadata`.
 pub const MAX_REMEMBERED: usize = 1 << 20;
+/// Bytes of the root folder the volume's change marker covers (and where its bitmap entry is
+/// looked for).
+const IDENTITY_ROOT: u64 = 64 * 1024;
 /// Bytes of the root directory read at mount to find the label.
 const LABEL_SCAN: u64 = 16 * 1024;
 /// The free space is counted at mount only for a bitmap up to this size.
@@ -121,6 +126,8 @@ pub struct ExFat {
     table: Arc<ExTable>,
     root: u64,
     info: VolumeInfo,
+    /// What the boot sector said about writing, read at mount.
+    health: VolumeHealth,
     /// Stream slot offsets of sets that cross a cluster boundary, by node.
     straddling: Arc<Mutex<HashMap<u64, (Meta, u64)>>>,
 }
@@ -156,6 +163,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<ExFat> {
             ))
         })?;
     let mut fs = ExFat {
+        health: health::health(&health::refusals(&geo, source.len())),
         source,
         geo,
         table,
@@ -240,6 +248,61 @@ impl ExFat {
         info.free_bytes = bitmap.and_then(|(first, len)| self.free_bytes(first, len));
         info.local_times = false;
         info
+    }
+
+    /// The volume's identity as it is now: `id` from the serial, the size and the cluster size
+    /// (they last as long as the volume), `change` from a mix of the allocation bitmap (every
+    /// file that is created, removed, grown or shrunk moves it) and the root folder's first 64
+    /// KiB. Best effort: a change that touches neither (a file rewritten in place in a subfolder,
+    /// with the same number of clusters) is not seen. The marks a write mount sets and clears
+    /// are not in it.
+    pub(crate) fn identity_now(&self) -> Result<VolumeIdentity> {
+        let mut id = [0u8; 16];
+        let (serial, rest) = id.split_at_mut(4);
+        serial.copy_from_slice(&self.geo.serial.to_le_bytes());
+        let (bytes, size) = rest.split_at_mut(8);
+        bytes.copy_from_slice(&self.geo.volume_bytes.to_le_bytes());
+        size.copy_from_slice(&self.geo.cluster_size.to_le_bytes());
+        let root = self.root_chain()?;
+        let len = usize::try_from(root.len().min(IDENTITY_ROOT)).unwrap_or(0);
+        let mut head = vec![0u8; len];
+        root.read_at(0, &mut head)?;
+        let (first, bitmap_len) = dir::find_bitmap(&head).ok_or_else(|| {
+            Error::from(Corruption::new(
+                "exFAT root folder",
+                Location::Unspecified,
+                CorruptKind::Other("no allocation bitmap entry"),
+            ))
+        })?;
+        let need = self.bitmap_bytes();
+        if bitmap_len < need {
+            return Err(Error::from(Corruption::new(
+                "exFAT allocation bitmap",
+                Location::Unspecified,
+                CorruptKind::Truncated {
+                    needed: need,
+                    available: bitmap_len,
+                },
+            )));
+        }
+        let bitmap = self.bitmap_source(first, bitmap_len)?;
+        let mut mix = health::Mix::new();
+        let mut buf = vec![0u8; BITMAP_PIECE];
+        let mut at = 0u64;
+        while at < need {
+            let take = usize::try_from(need.saturating_sub(at))
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let piece = buf.get_mut(..take).unwrap_or_default();
+            bitmap.read_at(at, piece)?;
+            mix.write(piece);
+            at = at.saturating_add(take as u64);
+        }
+        mix.write(&head);
+        Ok(VolumeIdentity {
+            id,
+            change: mix.finish(),
+        })
     }
 
     /// Free bytes from a small bitmap; `None` for a large or damaged one.
@@ -452,6 +515,22 @@ impl DirStream for ExDir {
 impl FileSystem for ExFat {
     fn info(&self) -> VolumeInfo {
         self.info.clone()
+    }
+
+    fn identity(&self) -> Option<VolumeIdentity> {
+        self.identity_now().ok()
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        Some(VolumeUuid::Serial32(self.geo.serial))
+    }
+
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
+    }
+
+    fn capabilities(&self) -> Option<&'static atlas_fs_core::capability::Capabilities> {
+        CAPABILITIES.first()
     }
 
     fn root(&self) -> NodeId {

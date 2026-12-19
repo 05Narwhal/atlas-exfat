@@ -51,6 +51,8 @@ mod bitmap;
 mod check;
 mod dirs;
 mod entries;
+#[cfg(test)]
+mod health_tests;
 pub mod names;
 #[cfg(test)]
 mod repair_tests;
@@ -64,23 +66,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use check::check;
 
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, IoContext, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, CheckReport, DirStream, Extent, FileAttributes, FileSystem,
-    FileSystemWrite, Metadata, NewTimes, NodeId, SetTimes, Stream, Timestamp, VolumeInfo,
-    WriteSupport,
+    FileSystemWrite, Metadata, NewTimes, NodeId, SetTimes, Stream, Timestamp, VolumeHealth,
+    VolumeIdentity, VolumeInfo, VolumeUuid, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 use atlas_fs_core::repair::{RepairJournal, Saved};
 
 use crate::ExFat;
-use crate::boot::{
-    FLAG_MEDIA_FAILURE, FLAG_VOLUME_DIRTY, Geometry, PERCENT_IN_USE_AT, VOLUME_FLAGS_AT,
-};
+use crate::boot::{FLAG_VOLUME_DIRTY, Geometry, PERCENT_IN_USE_AT, VOLUME_FLAGS_AT};
 use crate::dir::{
     ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_SYSTEM, FLAG_NO_FAT_CHAIN, Meta, SLOT, find_bitmap,
     find_upcase,
 };
+use crate::health;
 use crate::table::{ExTable, Next};
 use bitmap::Bitmap;
 use dirs::{Dir, MAX_BYTES};
@@ -249,7 +251,19 @@ impl BlockTarget for ReadOnlyView {
 ///
 /// The reason the volume is refused, as [`mount_writable`] gives it.
 pub fn write_check(source: Arc<dyn BlockSource>) -> Result<()> {
-    open_checked(Arc::new(ReadOnlyView(source)), WriteOptions::default()).map(|_| ())
+    write_check_with(source, WriteOptions::default())
+}
+
+/// [`write_check`] for the options the mount will be given. It also reads the whole volume, as
+/// the mount does, so a volume the mount would refuse as damaged is refused here, with the same
+/// words. The options matter: a volume whose only fault is clusters that files own and the bitmap
+/// calls free is refused without a repair journal and accepted with one.
+///
+/// # Errors
+///
+/// The reason the volume is refused, as [`mount_writable`] gives it.
+pub fn write_check_with(source: Arc<dyn BlockSource>, opts: WriteOptions) -> Result<()> {
+    open_checked(Arc::new(ReadOnlyView(source)), opts)?.examine()
 }
 
 /// The clusters of the heap that the byte `range` touches. A range that touches the boot region, the
@@ -294,23 +308,10 @@ fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<ExFa
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = crate::mount(Arc::clone(&source))?;
     let geo = reader.geometry().clone();
-    if geo.volume_bytes > source.len() {
-        return Err(refuse(
-            "the device or image is shorter than the volume says",
-        ));
-    }
-    if geo.fats != 1 {
-        return Err(refuse(
-            "this volume is TexFAT (two FATs), which is not written",
-        ));
-    }
-    if geo.volume_flags & 1 != 0 {
-        return Err(refuse("the volume keeps its second FAT as the active one"));
-    }
-    if geo.volume_flags & (FLAG_VOLUME_DIRTY | FLAG_MEDIA_FAILURE) != 0 {
-        return Err(refuse(
-            "the volume was not removed cleanly: run Windows' disk check on it first",
-        ));
+    // The states that refuse a write mount are decided in `health`, which the volume's own
+    // `health()` reads too.
+    if let Some(first) = health::refusals(&geo, source.len()).first() {
+        return Err(refuse(first.reason));
     }
     let table = Arc::clone(reader.fat_table());
     let root = reader.root_chain()?;
@@ -1486,6 +1487,21 @@ fn name_entries(units: &[u16]) -> Vec<u8> {
 }
 
 impl FileSystem for ExFatWrite {
+    fn identity(&self) -> Option<VolumeIdentity> {
+        // Read through the reader, which sees the volume as the writes leave it; the dirty mark
+        // is in the boot sector, which the marker does not cover.
+        self.reader.identity()
+    }
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        self.reader.volume_uuid()
+    }
+    fn health(&self) -> VolumeHealth {
+        // Mounted, so the volume's state passed the mount's decision; it is the writer's own now.
+        VolumeHealth::clean()
+    }
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        self.reader.capabilities()
+    }
     fn info(&self) -> VolumeInfo {
         let mut info = self.reader.info();
         let st = self.lock();

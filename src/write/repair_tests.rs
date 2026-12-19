@@ -579,3 +579,46 @@ fn repair_an_image_from_outside() {
     }
     std::fs::write(path, image).unwrap();
 }
+
+#[test]
+fn the_preflight_takes_the_journal_into_account_as_the_mount_does() {
+    // Clusters a file owns that the bitmap calls free: refused without a repair journal, allowed
+    // with one. The preflight must say what the mount says, both times.
+    for (cs, clusters) in SIZES {
+        let mut image = volume(cs, clusters);
+        let first = kept_first(&image);
+        set_bits(&mut image, &[first], false);
+        let without = mount_writable(
+            Arc::new(MemTarget::new(image.clone())),
+            WriteOptions::default(),
+        )
+        .err()
+        .expect("no journal: refused");
+        let check = super::write_check(source(&image)).expect_err("so is the preflight");
+        assert_eq!(check.to_string(), without.to_string(), "{cs}");
+        let journal = Arc::new(Journal::default());
+        let opts = || WriteOptions::default().with_repair(journal.clone());
+        super::write_check_with(source(&image), opts()).expect("a journal: allowed");
+        mount_writable(Arc::new(MemTarget::new(image.clone())), opts()).expect("and the mount");
+        assert!(journal.saved().is_empty(), "a preflight keeps nothing");
+    }
+}
+
+#[test]
+fn the_preflight_refuses_a_damaged_volume_as_the_mount_does() {
+    for (cs, clusters) in SIZES {
+        let mut image = volume(cs, clusters);
+        // A set checksum that is wrong.
+        let set = root_at(&image) + KEPT_SET;
+        image[set + 2] ^= 0xFF;
+        let mount = mount_writable(
+            Arc::new(MemTarget::new(image.clone())),
+            WriteOptions::default(),
+        )
+        .err()
+        .expect("the mount refuses damage");
+        assert!(matches!(mount, Error::ReadOnly { .. }), "{mount:?}");
+        let check = super::write_check(source(&image)).expect_err("so does the preflight");
+        assert_eq!(check.to_string(), mount.to_string(), "{cs}");
+    }
+}

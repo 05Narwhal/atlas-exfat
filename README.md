@@ -12,6 +12,7 @@ exFAT is the default on SDXC cards, large USB drives and many cameras. `atlas-ex
 - Directory **entry sets** (file, stream extension, name) with long UTF-16 names, timestamps with UTC offsets, and the volume label.
 - A file's data length is honoured, with zeros after its valid data length.
 - Entry sets that straddle a cluster boundary are found again by `metadata`.
+- **Volume identity and state**: `identity()` (a key for a saved search index), `volume_uuid()` (the serial, shown as `1234-ABCD`), `health()` (whether a write mount would accept the volume as it stands, from the boot sector's flags) and `capabilities()`.
 
 ## Quick start
 
@@ -132,6 +133,11 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Crash safety | - | real images (`release:exFAT`): a lost cluster is put right by chkdsk /f |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | generated images (`test:lost_clusters_are_freed_at_the_first_write_with_the_old_bytes_kept`): lost clusters, stale FAT entries and clusters that files own marked free, only with a repair journal that keeps the old bytes first (without one the last refuses the volume); not on a volume left dirty (refused); mkfs.exfat images: fsck.exfat -n flags a file's free cluster before the repair and is clean after (fsck.exfat -p fixes that one the same way, by setting the bit); it does not look for lost clusters, so there it confirms the result and not the fault; no chkdsk run on a repaired volume |
+
+Limits and unsupported features:
+
+- The search-index marker (`identity`) is a best effort: it covers the allocation bitmap and the root folder, so a file rewritten in place in a subfolder, with the same number of clusters, is not noticed.
+- The health verdict reads the boot sector (dirty, medium failure, TexFAT, active FAT, a short medium); damage inside the tree, a wrong up-case checksum and bitmap faults are found by the check, which `write::write_check_with` and the write mount both run.
 
 Names: up to 255 UTF-16 units, UTF-16, folded by the volume's up-case table; refused: control characters and the characters Windows refuses.
 <!-- /capabilities:exfat -->
