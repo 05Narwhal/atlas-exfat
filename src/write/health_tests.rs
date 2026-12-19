@@ -158,7 +158,11 @@ fn identity_names_the_volume_and_follows_its_content() {
         // Mounting for writing and closing, with no change: the dirty mark is not content.
         let target = Arc::new(MemTarget::new(image.clone()));
         let fs = mount_writable(target.clone(), WriteOptions::default()).unwrap();
-        assert_eq!(fs.identity(), Some(first), "mounted");
+        assert_eq!(
+            fs.identity(),
+            None,
+            "a mount that changes the volume has none"
+        );
         fs.writer().unwrap().close().unwrap();
         assert_eq!(
             read_mount(&target.snapshot()).identity(),
@@ -180,13 +184,10 @@ fn identity_names_the_volume_and_follows_its_content() {
                 &mut |_| std::ops::ControlFlow::Continue(()),
             )
             .unwrap();
-        let live = fs.identity().unwrap();
         fs.writer().unwrap().close().unwrap();
         let after = read_mount(&target.snapshot()).identity().unwrap();
-        assert_eq!(live.id, first.id);
         assert_eq!(after.id, first.id);
         assert_ne!(after.change, first.change, "the file moved the marker");
-        assert_eq!(live.change, after.change, "the mount saw the same");
     }
 }
 

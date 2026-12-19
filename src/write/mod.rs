@@ -1488,9 +1488,8 @@ fn name_entries(units: &[u16]) -> Vec<u8> {
 
 impl FileSystem for ExFatWrite {
     fn identity(&self) -> Option<VolumeIdentity> {
-        // Read through the reader, which sees the volume as the writes leave it; the dirty mark
-        // is in the boot sector, which the marker does not cover.
-        self.reader.identity()
+        // A volume that this mount changes has no marker that holds: a write mount reports none.
+        None
     }
     fn volume_uuid(&self) -> Option<VolumeUuid> {
         self.reader.volume_uuid()

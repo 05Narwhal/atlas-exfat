@@ -128,6 +128,8 @@ pub struct ExFat {
     info: VolumeInfo,
     /// What the boot sector said about writing, read at mount.
     health: VolumeHealth,
+    /// The volume's identity, made at mount (see [`ExFat::identity_now`]).
+    identity: Option<VolumeIdentity>,
     /// Stream slot offsets of sets that cross a cluster boundary, by node.
     straddling: Arc<Mutex<HashMap<u64, (Meta, u64)>>>,
 }
@@ -164,6 +166,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<ExFat> {
         })?;
     let mut fs = ExFat {
         health: health::health(&health::refusals(&geo, source.len())),
+        identity: None,
         source,
         geo,
         table,
@@ -172,6 +175,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<ExFat> {
         straddling: Arc::new(Mutex::new(HashMap::new())),
     };
     fs.info = fs.volume_info();
+    fs.identity = fs.identity_now().ok();
     Ok(fs)
 }
 
@@ -250,13 +254,14 @@ impl ExFat {
         info
     }
 
-    /// The volume's identity as it is now: `id` from the serial, the size and the cluster size
+    /// The volume's identity, made at mount: `id` from the serial, the size and the cluster size
     /// (they last as long as the volume), `change` from a mix of the allocation bitmap (every
-    /// file that is created, removed, grown or shrunk moves it) and the root folder's first 64
-    /// KiB. Best effort: a change that touches neither (a file rewritten in place in a subfolder,
-    /// with the same number of clusters) is not seen. The marks a write mount sets and clears
-    /// are not in it.
-    pub(crate) fn identity_now(&self) -> Result<VolumeIdentity> {
+    /// file that is created, removed, grown or shrunk moves it; a bitmap past
+    /// [`FREE_COUNT_LIMIT`] is sampled at both ends) and the root folder's first 64 KiB. Best
+    /// effort: a change that touches neither (a file rewritten in place in a subfolder, with the
+    /// same number of clusters) is not seen. The marks a write mount sets and clears are not in
+    /// it.
+    fn identity_now(&self) -> Result<VolumeIdentity> {
         let mut id = [0u8; 16];
         let (serial, rest) = id.split_at_mut(4);
         serial.copy_from_slice(&self.geo.serial.to_le_bytes());
@@ -288,15 +293,26 @@ impl ExFat {
         let bitmap = self.bitmap_source(first, bitmap_len)?;
         let mut mix = health::Mix::new();
         let mut buf = vec![0u8; BITMAP_PIECE];
-        let mut at = 0u64;
-        while at < need {
-            let take = usize::try_from(need.saturating_sub(at))
-                .unwrap_or(usize::MAX)
-                .min(buf.len());
-            let piece = buf.get_mut(..take).unwrap_or_default();
-            bitmap.read_at(at, piece)?;
-            mix.write(piece);
-            at = at.saturating_add(take as u64);
+        let mut piece_at = |at: u64, until: u64, mix: &mut health::Mix| -> Result<()> {
+            let mut at = at;
+            while at < until {
+                let take = usize::try_from(until.saturating_sub(at))
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                let piece = buf.get_mut(..take).unwrap_or_default();
+                bitmap.read_at(at, piece)?;
+                mix.write(piece);
+                at = at.saturating_add(take as u64);
+            }
+            Ok(())
+        };
+        if need <= FREE_COUNT_LIMIT {
+            piece_at(0, need, &mut mix)?;
+        } else {
+            // Too large to read at every mount: the two ends.
+            let end = BITMAP_PIECE as u64;
+            piece_at(0, end, &mut mix)?;
+            piece_at(need.saturating_sub(end), need, &mut mix)?;
         }
         mix.write(&head);
         Ok(VolumeIdentity {
@@ -518,7 +534,7 @@ impl FileSystem for ExFat {
     }
 
     fn identity(&self) -> Option<VolumeIdentity> {
-        self.identity_now().ok()
+        self.identity
     }
 
     fn volume_uuid(&self) -> Option<VolumeUuid> {

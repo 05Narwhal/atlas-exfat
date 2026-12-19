@@ -46,7 +46,7 @@ pub const CAPABILITIES: &[Capabilities] =
         Capabilities::new("exfat", "exFAT", Kind::Filesystem, EXFAT_READ, EXFAT_WRITE)
             .crate_name("atlas-exfat")
             .limits(&[
-                "The search-index marker (`identity`) is a best effort: it covers the allocation bitmap and the root folder, so a file rewritten in place in a subfolder, with the same number of clusters, is not noticed.",
+                "The search-index marker (`identity`, on a read mount; a write mount has none) is a best effort: it covers the allocation bitmap (its two ends when it is over 1 MiB) and the root folder's first 64 KiB, so a file rewritten in place in a subfolder, with the same number of clusters, is not noticed.",
                 "The health verdict reads the boot sector (dirty, medium failure, TexFAT, active FAT, a short medium); damage inside the tree, a wrong up-case checksum and bitmap faults are found by the check, which `write::write_check_with` and the write mount both run.",
             ])
             .name_rule(
