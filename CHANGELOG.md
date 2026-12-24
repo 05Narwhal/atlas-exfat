@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.2.0-a
 
 - `FileSystem::identity` (search-index key: `id` from the serial, size and cluster size; `change` from the allocation bitmap (its two ends when over 1 MiB) and the root folder's first 64 KiB, best effort; made at mount; a write mount reports none), `volume_uuid` (the serial, `Serial32`), `health` (the write mount's own refusals, from one decision: not removed cleanly, a medium failure, TexFAT, an active second FAT, a medium shorter than the volume) and `capabilities`, on the read and the write mount (Y5 M4). A medium failure now says so, not "not removed cleanly".
 - `write::write_check_with(source, options)`, and `write_check` now reads the whole volume as the mount does: a volume the mount refuses as damaged is refused by the preflight, with the same words (with a repair journal in the options, a volume whose only fault is clusters that files own marked free is allowed, as the mount allows it).
