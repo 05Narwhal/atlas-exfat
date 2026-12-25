@@ -487,7 +487,7 @@ impl ExFatWrite {
         Ok(())
     }
 
-    /// Before every change. A write after [`FileSystemWrite::close`] (the app closes a volume
+    /// Before every change. A write after [`FileSystemWrite::close`] (a caller may close a volume
     /// that has been quiet for a while and keeps writing on) sets `VolumeDirty` again, as the
     /// mount does; the first change repairs what the mount found.
     fn begin_write(&self, st: &mut State) -> Result<()> {

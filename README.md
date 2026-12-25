@@ -12,6 +12,8 @@ exFAT is the default on SDXC cards, large USB drives and many cameras. `atlas-ex
 - Directory **entry sets** (file, stream extension, name) with long UTF-16 names, timestamps with UTC offsets, and the volume label.
 - A file's data length is honoured, with zeros after its valid data length.
 - Entry sets that straddle a cluster boundary are found again by `metadata`.
+- **Writing** (`write::mount_writable`): create files and folders, overwrite, rename, move, remove, attributes and times.
+- **A consistency check** (`write::check`) that reports and never writes.
 - **Volume identity and state**: `identity()` (a key for a saved search index), `volume_uuid()` (the serial, shown as `1234-ABCD`), `health()` (whether a write mount would accept the volume as it stands, from the boot sector's flags) and `capabilities()`.
 
 ## Quick start

@@ -3,13 +3,15 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! exFAT, read-only.
+//! An exFAT reader and writer.
 //!
 //! [`mount`] parses the boot sector ([`boot`]), loads the first FAT
 //! ([`table`]) and answers the [`FileSystem`] calls. Directories are walked
 //! by [`dir::Walker`] over a cluster chain; a file is the chain of its
 //! clusters (or one contiguous run when its stream says it has no FAT
 //! chain), cut to its data length, with zeros after its valid data length.
+//! [`write::mount_writable`] opens a volume for writing, after checking all
+//! of it. The guide below covers each topic.
 //!
 //! Node ids are the volume byte offset of the file entry set's primary. The
 //! root is the first byte of the root cluster plus one (an entry offset is
@@ -19,6 +21,9 @@
 //! directory's next cluster, which a bare offset cannot find. The listing
 //! and lookup remember where such a set's stream slot is, so `metadata`
 //! can answer for it; the table holds at most [`MAX_REMEMBERED`] sets.
+//!
+//! Damaged input is an error, never a panic: every length, offset and count
+//! read from the disk is checked before use.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -41,7 +46,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail
